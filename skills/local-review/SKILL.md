@@ -4,7 +4,7 @@ description: Review local, not-yet-pushed changes the way pr-review reviews a PR
 argument-hint: "[low|medium|high|xhigh|max] [path] [--branch] [--no-tests]"
 disable-model-invocation: true
 effort: high
-allowed-tools: Skill, Read, Edit, Write, Grep, Glob, Bash(git diff *), Bash(git status *), Bash(git log *), Bash(git show *), Bash(git blame *), Bash(git rev-parse *), Bash(git grep *), Bash(git ls-files *), Bash(python3 -I ${CLAUDE_SKILL_DIR}/scripts/local_review.py *)
+allowed-tools: Skill, Read, Edit, Write, Grep, Glob, Bash(git diff *), Bash(git status *), Bash(git log *), Bash(git show *), Bash(git blame *), Bash(git rev-parse *), Bash(git grep *), Bash(git ls-files *), Bash(gh search code *), Bash(gh issue view *), Bash(python3 -I ${CLAUDE_SKILL_DIR}/scripts/local_review.py *)
 ---
 
 # Local review
@@ -17,7 +17,8 @@ the project's own gates and tests. The working tree is the only output: the user
 
 - **Working tree only.** Never commit, stage, stash, reset, checkout, rebase or push, and post
   nothing to a code host, chat or issue tracker. The script's snapshots are unreferenced commits:
-  they don't move HEAD, the index or any ref.
+  they don't move HEAD, the index or any local branch. Its fetch of the default branch moves only
+  that remote-tracking ref.
 - **The project's standards win.** Its instruction files, CI config and task runner decide how
   code is written and checked; the user's own `CLAUDE.md` fills the gaps. When the two conflict,
   follow the project and list the conflict in the report.
@@ -44,7 +45,7 @@ the project's own gates and tests. The working tree is the only output: the user
 
 ## 1. Scope and snapshot
 
-Parse `$ARGUMENTS`: an effort level for `code-review` (none: let it reuse the last one), an
+Parse `$ARGUMENTS`: an effort level for `code-review` (none: the `effort:` line in `## Size`), an
 optional path that narrows the review (gates and tests still cover the whole change),
 `--branch`, `--no-tests`.
 
@@ -67,6 +68,10 @@ The diff under review is `git diff <base> <before>` (append `-- <path>` when a p
 Unlike plain `git diff`, it includes untracked files. Use it everywhere a diff is needed,
 including the hunks in `<file context>`. When the script notes unpushed commits outside the
 scope, say so in one line.
+
+`## Size` and `## Merge with <default>` feed the review rules in step 3. A `merge` finding's fix
+needs a rebase, which this skill never does, so its status is `not applied — rebase onto
+<default>` plus the exact edit (e.g. `down_revision = "<head on default>"`).
 
 ## 2. Learn the standards
 
@@ -98,22 +103,14 @@ failing gate.
 
 ## 3. Review
 
-Invoke the `code-review` skill with the level (and path) from `$ARGUMENTS`, never `--comment` or
-`--fix`. Follow its methodology for finding and verifying issues, with two overrides:
+Review by `${CLAUDE_SKILL_DIR}/../pr-review/review-rules.md`, the same rules `pr-review` and
+review-watch use for PRs, so a check added there reaches both. Run `code-review` with the level
+(and path) from `$ARGUMENTS`, never `--comment` or `--fix`. Here:
 
-- **Target:** the diff is `git diff <base> <before>`, not what `code-review` would resolve on
-  its own. Pass that exact command to every reviewer subagent it starts.
-- **Reporting:** don't call `ReportFindings`; keep the verified findings for step 4.
-
-Also:
-
-- Flag changed lines that break a rule from step 2 as category `standards`, citing the rule's
-  `file:line`. Only rules the project states, not taste.
-- When the change crosses a boundary (a route's status codes and errors count), run "Check other
-  repos when the change crosses a boundary" from `${CLAUDE_SKILL_DIR}/../pr-review/SKILL.md`.
-  Either way, `## Checked and clean` names the repos searched, or why the check didn't apply.
-- Classify each finding as **Must fix**, **To confirm** or **Optional** by that file's
-  "Output format" definitions.
+- the target is the prep's `diff:` command, `git diff <base> <before>` (append `-- <path>` when
+  a path was given), and its `files:` root is the working tree;
+- the `standards` rules are the ones you read in step 2;
+- keep the verified findings for step 4 instead of posting them.
 
 ## 4. Apply
 
@@ -121,6 +118,10 @@ Also:
   intent only the user knows, so it goes in the report as a question.
 - Before each fix, re-read the surrounding code and follow the conventions list, so the fix reads
   like the rest of the module.
+- Before a fix that removes, moves or makes conditional a call, or changes a signature or return
+  value, run the `## Callers` check of `${CLAUDE_SKILL_DIR}/../pr-review/review-rules.md` on the
+  fix. If a caller would lose the behavior, extend the fix to cover that caller, or move the
+  finding to **To confirm** naming the caller's `path:line`.
 - For a behavior-changing **Must fix** where the project expects tests, add a regression test in
   the module's existing style; when practical, watch it fail before applying the fix.
 - Drop a finding, with a one-line reason, when re-reading shows it's wrong, when it sits in code
@@ -180,7 +181,7 @@ Write `local-review-<branch>.md` (slashes in the branch name become `-`) to the 
 scratchpad (or the system temp directory when there is none) with `Write`:
 
 - Header: repo, branch, scope, base, before, after.
-- Findings in the format of "Output format" in `${CLAUDE_SKILL_DIR}/../pr-review/SKILL.md`
+- Findings in the "Output format" of `${CLAUDE_SKILL_DIR}/../pr-review/review-rules.md`
   (groups, continuous numbering, finding blocks, `<file context>` from `git diff <base> <before>`,
   the closing `## Checked and clean` line). After each `</comment>`, add a status line:
   `Status: applied`, `Status: applied + test <path>`, or `Status: not applied — <question>`.

@@ -1,20 +1,29 @@
-"""Snapshot a git working tree and inventory a project's standards, gates and CI for the local-review skill.
+"""Prepare a review: snapshot a working tree or fetch a PR, then inventory the project's standards, gates and CI.
 
 Usage:
     local_review.py prepare [--branch] [--repo DIR]
     local_review.py snapshot [--repo DIR]
+    local_review.py pr URL [--repo DIR]
 
-`prepare` records the working tree as an unreferenced commit, resolves the review scope and prints an
-inventory of instruction files, task-runner recipes, hooks, CI commands and tool configs.
+`prepare` records the working tree as an unreferenced commit, resolves the review scope and prints the
+diff command, the change's size, how it merges into the default branch, and an inventory of instruction
+files, task-runner recipes, hooks, CI commands and tool configs.
 `snapshot` only records the working tree and prints the commit sha.
+`pr` does the same for a GitHub PR, in any repo: it uses the clone at DIR/<repo>, the repo DIR is in or
+its sibling <repo>, else a bare clone it keeps under $XDG_CACHE_HOME/local-review. It fetches the PR's
+base branch (its baseRefName) and head, and exports the head's files to a directory in the same cache.
 
-Neither command touches the index, refs, stash or files: the snapshot is built in a temporary index and
-written with `git commit-tree`, so it leaves only unreferenced objects that `git gc` prunes later.
+No command touches the index, local branches, stash or files: the snapshot is built in a temporary
+index and written with `git commit-tree`, so it leaves only unreferenced objects that `git gc` prunes later.
+`prepare` and `pr` fetch the base branch, which moves only its remote-tracking ref, and merge the change
+into it with `git merge-tree`, which writes only unreferenced objects. `pr` fetches the PR head without
+creating a ref and exports it through a temporary index.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -22,7 +31,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from typing import Iterable
 
 MAX_UNTRACKED_BYTES = 5 * 1024 * 1024
 MAX_COMMAND_CHARS = 300
@@ -119,10 +130,61 @@ TASK_SECTION = re.compile(r"^\[tool\.(poe\.tasks|pdm\.scripts|hatch\.envs\.[\w-]
 TOML_KEY = re.compile(r"^([A-Za-z0-9_-]+)\s*=")
 TOX_ENV = re.compile(r"^\[testenv:([^\]]+)\]")
 NOX_SESSION = re.compile(r"@nox\.session[^\n]*\n(?:@[^\n]*\n)*def\s+(\w+)")
+ALEMBIC_ASSIGNMENT = re.compile(r"^(revision|down_revision)\s*(?::[^=]+)?=\s*(.+?)\s*(?:#.*)?$")
+
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+EFFORT_BY_SIZE = ((200, "medium"), (600, "high"))
+LARGE_CHANGE_EFFORT = "xhigh"
+RISK_EFFORT = "high"
+SMALL_CHANGE_LINES = 50
+MAX_RISK_PATHS = 5
+RISK_WORDS = frozenset(
+    {
+        "alembic",
+        "audit",
+        "auth",
+        "authn",
+        "authz",
+        "authentication",
+        "authorization",
+        "celery",
+        "event",
+        "events",
+        "migration",
+        "migrations",
+        "permission",
+        "permissions",
+        "rbac",
+        "task",
+        "tasks",
+        "temporal",
+        "webhook",
+        "webhooks",
+        "worker",
+        "workers",
+    }
+)
+PATH_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+DOC_PATH = re.compile(r"\.(md|mdx|rst|txt|adoc)$", re.IGNORECASE)
+TEST_LINE_WEIGHT = 0.25
+TEST_PATH = re.compile(r"(^|/)(tests?|__tests__)/|(^|/)test_[^/]*\.py$|_test\.py$|\.(test|spec)\.[^/]+$")
+GENERATED_PATH = re.compile(
+    r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|uv\.lock)$|\.snap$|_baseline\.json$"
+)
+
+PR_URL = re.compile(r"^https://github\.com/(?P<owner>[\w.-]+)/(?P<name>[\w.-]+)/pull/(?P<number>\d+)\b")
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "local-review"
+EXPORT_MAX_AGE_SECONDS = 7 * 24 * 3600
+GH_CREDENTIALS = (
+    "-c",
+    "credential.https://github.com.helper=",
+    "-c",
+    "credential.https://github.com.helper=!gh auth git-credential",
+)
 
 
 class GitError(RuntimeError):
-    """A git command exited non-zero."""
+    """A git or gh command exited non-zero."""
 
 
 def run_git(repo: Path, *args: str, env: dict[str, str] | None = None, stdin: str | None = None) -> str:
@@ -244,6 +306,146 @@ def resolve_scope(repo: Path, branch_mode: bool) -> dict[str, str | int]:
     return scope
 
 
+def line_weight(path: str) -> float:
+    """Weigh a file's added lines: generated files count 0, tests TEST_LINE_WEIGHT, everything else 1."""
+    if GENERATED_PATH.search(path):
+        return 0.0
+    if TEST_PATH.search(path):
+        return TEST_LINE_WEIGHT
+    return 1.0
+
+
+def weighted_size(additions: Iterable[tuple[str, int]]) -> float:
+    """Sum the added lines of each (path, added lines) pair, weighted by line_weight."""
+    return sum(added * line_weight(path) for path, added in additions)
+
+
+def effort_for_size(size: float) -> str:
+    """Map a weighted size to a review effort level."""
+    for limit, effort in EFFORT_BY_SIZE:
+        if size < limit:
+            return effort
+    return LARGE_CHANGE_EFFORT
+
+
+def path_words(path: str) -> set[str]:
+    """Split a path into lowercase words at separators and camelCase boundaries."""
+    return {word.lower() for word in PATH_WORD.findall(path)}
+
+
+def risk_paths(paths: Iterable[str]) -> list[str]:
+    """Return the code paths (not tests, docs or generated files) whose words name auth, audit, migrations, events, tasks or workers."""
+    return [
+        path for path in paths if line_weight(path) == 1.0 and not DOC_PATH.search(path) and RISK_WORDS & path_words(path)
+    ]
+
+
+def effort_for_change(size: float, risky: bool) -> str:
+    """Map a weighted size to a review effort level, raised to RISK_EFFORT when the change touches a risk path."""
+    effort = effort_for_size(size)
+    if risky and EFFORT_LEVELS.index(effort) < EFFORT_LEVELS.index(RISK_EFFORT):
+        return RISK_EFFORT
+    return effort
+
+
+def diff_additions(repo: Path, base: str, change: str) -> list[tuple[str, int]]:
+    """Return (path, added lines) for each file the diff touches; binary files count 0."""
+    output = run_git(repo, "diff", "--numstat", "--no-renames", "-z", base, change)
+    additions: list[tuple[str, int]] = []
+    for record in output.split("\0"):
+        added, _, rest = record.partition("\t")
+        path = rest.partition("\t")[2]
+        if path:
+            additions.append((path, int(added) if added.isdigit() else 0))
+    return additions
+
+
+def size_report(repo: Path, base: str, change: str) -> list[str]:
+    """Describe the diff's weighted size, its risk paths, the effort they map to, and whether the small-change rules apply."""
+    additions = diff_additions(repo, base, change)
+    size = weighted_size(additions)
+    risky = risk_paths(path for path, _ in additions)
+    lines = [f"weighted added lines: {size:.0f} (test lines x{TEST_LINE_WEIGHT}, lockfiles and snapshots x0)"]
+    if risky:
+        more = f" +{len(risky) - MAX_RISK_PATHS} more" if len(risky) > MAX_RISK_PATHS else ""
+        lines.append(f"risk paths (effort at least {RISK_EFFORT}): {', '.join(risky[:MAX_RISK_PATHS])}{more}")
+    lines.append(f"effort: {effort_for_change(size, bool(risky))}")
+    if size < SMALL_CHANGE_LINES:
+        lines.append(f"small change: under {SMALL_CHANGE_LINES} weighted lines, the small-change rules apply")
+    return lines
+
+
+def fetch_default(repo: Path, default: str) -> str:
+    """Fetch the default branch from origin, so the merge check sees what landed since the last fetch."""
+    remote, _, branch = default.partition("/")
+    if remote != "origin" or not branch:
+        return f"not fetched: {default} is not a branch of origin"
+    try:
+        run_git(repo, "fetch", "--quiet", remote, branch)
+    except GitError as error:
+        return f"fetch failed, using the last fetched {default}: {error}"
+    return f"fetched {default} at {try_git(repo, 'rev-parse', '--short', default)}"
+
+
+def merge_tree(repo: Path, base_ref: str, change: str) -> tuple[str, list[str]]:
+    """Merge the change into base_ref in memory; return the merged tree and the conflicted paths."""
+    result = subprocess.run(
+        ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", base_ref, change],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode not in (0, 1):
+        raise GitError(f"git merge-tree: {result.stderr.strip()}")
+    tree, *conflicts = result.stdout.splitlines()
+    return tree, [path for path in conflicts if path]
+
+
+def alembic_parents(value: object) -> tuple[str, ...]:
+    """Normalise a `down_revision` value (None, a string or a tuple of strings) to a tuple of revisions."""
+    if isinstance(value, (tuple, list)):
+        return tuple(str(item) for item in value)
+    return (str(value),) if value else ()
+
+
+def alembic_heads(repo: Path, treeish: str, directories: list[str]) -> dict[str, list[str]]:
+    """Return the Alembic head revisions of each of `directories` that holds migrations at `treeish`."""
+    output = try_git(repo, "grep", "-E", "^(down_)?revision[[:space:]]*(:[^=]+)?=", treeish, "--", *directories)
+    assignments: dict[str, dict[str, object]] = {}
+    for line in output.splitlines():
+        path, _, content = line.removeprefix(f"{treeish}:").partition(":")
+        match = ALEMBIC_ASSIGNMENT.match(content)
+        if not match or str(Path(path).parent) not in directories:
+            continue
+        try:
+            assignments.setdefault(path, {})[match.group(1)] = ast.literal_eval(match.group(2))
+        except (ValueError, SyntaxError):
+            continue
+    chains: dict[str, dict[str, tuple[str, ...]]] = {}
+    for path, values in assignments.items():
+        if isinstance(values.get("revision"), str) and "down_revision" in values:
+            directory = chains.setdefault(str(Path(path).parent), {})
+            directory[str(values["revision"])] = alembic_parents(values["down_revision"])
+    heads: dict[str, list[str]] = {}
+    for directory, revisions in chains.items():
+        referenced = {parent for parents in revisions.values() for parent in parents}
+        heads[directory] = sorted(set(revisions) - referenced)
+    return heads
+
+
+def merge_report(repo: Path, base_ref: str, change: str, paths: list[str]) -> list[str]:
+    """Describe how the change merges into base_ref: drift, conflicts and Alembic heads."""
+    lines = [f"commits on {base_ref} not in the change: {count_commits(repo, f'{change}..{base_ref}')}"]
+    tree, conflicts = merge_tree(repo, base_ref, change)
+    lines.append(f"conflicts: {', '.join(conflicts)}" if conflicts else "conflicts: none")
+    directories = sorted({str(Path(path).parent) for path in paths})
+    before = alembic_heads(repo, base_ref, directories)
+    for directory, heads in alembic_heads(repo, tree, directories).items():
+        verdict = "MULTIPLE HEADS" if len(heads) > 1 else "one head"
+        lines.append(f"alembic {directory}: {verdict} after merge {heads}; on {base_ref}: {before.get(directory, [])}")
+    return lines
+
+
 def changed_files(repo: Path, base: str, snapshot: str, untracked: set[str]) -> list[str]:
     """Return `status path` lines for the diff between base and snapshot, marking untracked files."""
     output = run_git(repo, "diff", "--name-status", "-z", "-M", base, snapshot)
@@ -350,7 +552,7 @@ def runner_dirs(repo: Path, changed_paths: list[str]) -> list[Path]:
             chain.append(parent)
             parent = parent.parent
         for directory in reversed(chain):
-            if directory not in dirs:
+            if directory not in dirs and directory.is_dir():
                 dirs.append(directory)
     return dirs
 
@@ -456,19 +658,23 @@ def runner_summary(repo: Path, directory: Path) -> list[str]:
 
 
 def git_hooks(repo: Path) -> list[str]:
-    """List the active, non-sample git hooks and the hook managers configured in the repo."""
-    lines: list[str] = []
+    """List the active, non-sample git hooks installed in the repo."""
     hooks_path = try_git(repo, "config", "--get", "core.hooksPath")
     hooks_dir = repo / (hooks_path or run_git(repo, "rev-parse", "--git-path", "hooks").strip())
     managed_by_husky = hooks_dir.resolve().parent == (repo / ".husky").resolve()
-    if hooks_dir.is_dir() and not managed_by_husky:
-        active = sorted(
-            entry.name
-            for entry in hooks_dir.iterdir()
-            if entry.is_file() and not entry.name.endswith(".sample") and os.access(entry, os.X_OK)
-        )
-        if active:
-            lines.append(f"git hooks ({hooks_dir}): {', '.join(active)}")
+    if not hooks_dir.is_dir() or managed_by_husky:
+        return []
+    active = sorted(
+        entry.name
+        for entry in hooks_dir.iterdir()
+        if entry.is_file() and not entry.name.endswith(".sample") and os.access(entry, os.X_OK)
+    )
+    return [f"git hooks ({hooks_dir}): {', '.join(active)}"] if active else []
+
+
+def hook_managers(repo: Path) -> list[str]:
+    """List the hook managers (pre-commit, husky, lefthook) the project configures."""
+    lines: list[str] = []
     pre_commit = repo / ".pre-commit-config.yaml"
     if pre_commit.is_file():
         ids = PRE_COMMIT_ID.findall(read_text(pre_commit))
@@ -652,11 +858,142 @@ def tool_configs(repo: Path) -> list[str]:
     return found
 
 
+def github_url(owner: str, name: str) -> str:
+    """Return the https clone URL of a GitHub repo."""
+    return f"https://github.com/{owner}/{name}.git"
+
+
+def pull_request(url: str) -> dict[str, str]:
+    """Return the PR's base branch, head branch, head commit and state as gh reports them."""
+    result = subprocess.run(
+        ["gh", "pr", "view", url, "--json", "baseRefName,headRefName,headRefOid,state"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise GitError(f"gh pr view {url}: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
+def github_remote(repo: Path, owner: str, name: str) -> str:
+    """Return the name of the remote of `repo` that points at github.com/owner/name, or "" when none does."""
+    target = re.compile(rf"github\.com[:/]{re.escape(owner)}/{re.escape(name)}(\.git)?/?$", re.IGNORECASE)
+    for line in try_git(repo, "remote", "-v").splitlines():
+        remote, _, location = line.partition("\t")
+        if target.search(location.split(" ")[0]):
+            return remote
+    return ""
+
+
+def local_clone(start: Path, owner: str, name: str) -> tuple[Path, str] | None:
+    """Find a clone of github.com/owner/name at start/<name>, the work tree start is in, or that tree's sibling <name>."""
+    candidates = [start / name]
+    root = try_git(start, "rev-parse", "--show-toplevel") if start.is_dir() else ""
+    if root:
+        candidates += [Path(root), Path(root).parent / name]
+    for candidate in candidates:
+        remote = github_remote(candidate, owner, name) if candidate.is_dir() else ""
+        if remote:
+            return repo_root(candidate), remote
+    return None
+
+
+def cache_clone(owner: str, name: str) -> Path:
+    """Return the bare clone of github.com/owner/name kept under CACHE_DIR, cloning it on first use."""
+    path = CACHE_DIR / "repos" / owner / f"{name}.git"
+    if not path.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        run_git(path.parent, *GH_CREDENTIALS, "clone", "--bare", "--quiet", github_url(owner, name), str(path))
+    return path
+
+
+def fetch_pull_request(repo: Path, remote: str, parts: dict[str, str], pr: dict[str, str]) -> str:
+    """Fetch the base branch into its remote-tracking ref and the PR head without a ref; return the base ref."""
+    base_ref = f"{remote}/{pr['baseRefName']}"
+    run_git(
+        repo,
+        *GH_CREDENTIALS,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        github_url(parts["owner"], parts["name"]),
+        f"+refs/heads/{pr['baseRefName']}:refs/remotes/{base_ref}",
+        f"+refs/pull/{parts['number']}/head",
+    )
+    if not try_git(repo, "rev-parse", "--verify", "--quiet", f"{pr['headRefOid']}^{{commit}}"):
+        raise GitError(f"the PR head {pr['headRefOid']} was not fetched; it was likely force-pushed meanwhile, rerun")
+    return base_ref
+
+
+def prune_exports(root: Path) -> None:
+    """Delete exported trees and diffs that no review has used for EXPORT_MAX_AGE_SECONDS."""
+    cutoff = time.time() - EXPORT_MAX_AGE_SECONDS
+    for path in root.glob("*/*/*"):
+        if path.lstat().st_mtime >= cutoff:
+            continue
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+
+
+def export_tree(repo: Path, commit: str, target: Path) -> None:
+    """Write the files of `commit` to `target` through a temporary index, leaving the repo's index and work tree alone."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(dir=target.parent, prefix=".export-"))
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp, "index")), "GIT_LFS_SKIP_SMUDGE": "1"}
+            run_git(repo, "read-tree", commit, env=env)
+            run_git(repo, f"--work-tree={staging}", "checkout-index", "--all", "--force", env=env)
+        staging.rename(target)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def write_diff(repo: Path, base: str, change: str, target: Path) -> None:
+    """Write `git diff base change` to `target` byte for byte."""
+    partial = target.with_name(f".{target.name}.partial")
+    with partial.open("wb") as handle:
+        result = subprocess.run(["git", "diff", base, change], cwd=repo, stdout=handle, stderr=subprocess.PIPE)
+    if result.returncode != 0:
+        partial.unlink(missing_ok=True)
+        raise GitError(f"git diff {base} {change}: {result.stderr.decode(errors='replace').strip()}")
+    partial.replace(target)
+
+
+def changed_paths(files: list[str]) -> list[str]:
+    """Return the current path of each `status path` line from changed_files."""
+    return [line.split("  ", 1)[1].split(" -> ")[-1].replace("   (untracked)", "") for line in files]
+
+
 def print_section(title: str, lines: list[str]) -> None:
     """Print a titled section, or nothing when it has no lines."""
     if lines:
         print(f"\n## {title}")
         print("\n".join(lines))
+
+
+def print_changes(repo: Path, base: str, change: str, files: list[str]) -> None:
+    """Print the size of the change and the files it touches."""
+    print_section("Size", size_report(repo, base, change))
+    shown = files[:MAX_FILES_LISTED]
+    more = [f"… +{len(files) - MAX_FILES_LISTED} more"] if len(files) > MAX_FILES_LISTED else []
+    print_section(f"Changed files ({len(files)})", shown + more)
+
+
+def print_inventory(root: Path, paths: list[str], hooks: list[str]) -> None:
+    """Print the instruction files, task runners, hooks, CI and tool configs of the project at `root`."""
+    print_section("Instruction files", instruction_files(root, paths))
+    runners: list[str] = []
+    for directory in runner_dirs(root, paths):
+        runners += runner_summary(root, directory)
+    print_section("Task runners", runners)
+    print_section("Hooks", hooks)
+    print_section("CI", ci_summary(root))
+    configs = tool_configs(root)
+    print_section("Tool configs at the root", [", ".join(configs)] if configs else [])
 
 
 def prepare(repo: Path, branch_mode: bool) -> int:
@@ -673,6 +1010,7 @@ def prepare(repo: Path, branch_mode: bool) -> int:
         return 0
     print(f"base: {scope['base']}")
     print(f"diff: git diff {scope['base']} {snapshot}")
+    print(f"files: {repo}")
     if scope["unpushed"] and scope["base"] != try_git(repo, "rev-parse", str(scope["upstream"])) and not branch_mode:
         print(f"note: {scope['unpushed']} unpushed commits are outside this scope; --branch includes them")
     if skipped:
@@ -681,30 +1019,67 @@ def prepare(repo: Path, branch_mode: bool) -> int:
     if not files:
         print("nothing to review: the diff is empty")
         return 0
-    paths = [line.split("  ", 1)[1].split(" -> ")[-1].replace("   (untracked)", "") for line in files]
-    shown = files[:MAX_FILES_LISTED]
-    more = [f"… +{len(files) - MAX_FILES_LISTED} more"] if len(files) > MAX_FILES_LISTED else []
-    print_section(f"Changed files ({len(files)})", shown + more)
-    print_section("Instruction files", instruction_files(repo, paths))
-    runners: list[str] = []
-    for directory in runner_dirs(repo, paths):
-        runners += runner_summary(repo, directory)
-    print_section("Task runners", runners)
-    print_section("Hooks", git_hooks(repo) + claude_hooks(repo))
-    print_section("CI", ci_summary(repo))
-    configs = tool_configs(repo)
-    print_section("Tool configs at the root", [", ".join(configs)] if configs else [])
+    paths = changed_paths(files)
+    print_changes(repo, str(scope["base"]), snapshot, files)
+    default = str(scope["default"])
+    merge = [fetch_default(repo, default), *merge_report(repo, default, snapshot, paths)] if default else []
+    print_section(f"Merge with {default}", merge or ["not checked: no default branch"])
+    print_inventory(repo, paths, git_hooks(repo) + hook_managers(repo) + claude_hooks(repo))
+    return 0
+
+
+def prepare_pr(start: Path, url: str) -> int:
+    """Fetch a PR's base and head without checking anything out, export its files and print the inventory."""
+    match = PR_URL.match(url)
+    if not match:
+        raise GitError(f"not a GitHub pull request URL: {url}")
+    parts = match.groupdict()
+    pr = pull_request(url)
+    found = local_clone(start, parts["owner"], parts["name"])
+    repo, remote = found or (cache_clone(parts["owner"], parts["name"]), "origin")
+    base_ref = fetch_pull_request(repo, remote, parts, pr)
+    head = pr["headRefOid"]
+    merge_base = run_git(repo, "merge-base", base_ref, head).strip()
+    exports = CACHE_DIR / "trees"
+    prune_exports(exports)
+    tree = exports / parts["owner"] / parts["name"] / f"{parts['number']}-{head[:12]}"
+    if not tree.is_dir():
+        export_tree(repo, head, tree)
+    os.utime(tree)
+    diff_file = tree.with_name(f"{tree.name}.diff")
+    write_diff(repo, merge_base, head, diff_file)
+    print(f"repo: {repo} ({'local clone' if found else 'cache clone'})")
+    print(f"pr: {url} ({pr['state'].lower()})")
+    print(f"base: {base_ref} at {try_git(repo, 'rev-parse', '--short', base_ref)}")
+    print(f"head: {head} ({pr['headRefName']})")
+    print(f"merge-base: {merge_base}")
+    print(f"diff: git -C {repo} diff {merge_base} {head}")
+    print(f"diff file: {diff_file}")
+    print(f"files: {tree}")
+    files = changed_files(repo, merge_base, head, set())
+    if not files:
+        print("nothing to review: the diff is empty")
+        return 0
+    paths = changed_paths(files)
+    print_changes(repo, merge_base, head, files)
+    print_section(f"Merge with {base_ref}", merge_report(repo, base_ref, head, paths))
+    print_inventory(tree, paths, hook_managers(tree) + claude_hooks(tree))
     return 0
 
 
 def main() -> int:
-    """Parse arguments and dispatch to `prepare` or `snapshot`."""
+    """Parse arguments and dispatch to `prepare`, `snapshot` or `pr`."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("prepare", "snapshot"))
+    parser.add_argument("command", choices=("prepare", "snapshot", "pr"))
+    parser.add_argument("url", nargs="?", help="the pull request URL, for `pr`")
     parser.add_argument("--branch", action="store_true", help="review the whole branch against the default branch")
-    parser.add_argument("--repo", default=".", help="any directory inside the work tree")
+    parser.add_argument("--repo", default=".", help="any directory inside the work tree; for `pr`, where to look for a clone")
     args = parser.parse_args()
+    if (args.command == "pr") != bool(args.url):
+        parser.error("`pr` takes a pull request URL and the other commands take none")
     try:
+        if args.command == "pr":
+            return prepare_pr(Path(args.repo).resolve(), args.url)
         repo = repo_root(Path(args.repo).resolve())
         if args.command == "snapshot":
             sha, _, skipped = take_snapshot(repo)
