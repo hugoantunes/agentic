@@ -41,6 +41,14 @@ When the `## Size` section says `small change`, off-diff findings are one line e
 `[<label>] <claim> — <path>:<line>`, in the PR review body or the local report, never a full
 block. No group is capped: report every finding that survives verification.
 
+## Re-review
+
+When the caller names the commit an earlier review saw, report **To confirm** and **Optional**
+findings only on lines changed since that commit: `git -C <repo> diff <earlier commit> <head>`.
+The earlier review already covered the rest, and its questions belonged there. A **Must fix** is
+reported wherever it is. If the earlier commit can't be read (force-pushed away, not fetched),
+review the whole change.
+
 ## Merge with the base
 
 `## Merge with <base>` comes from merging the change into the freshly fetched base in memory:
@@ -141,10 +149,21 @@ has no findings**; never print an empty section. Number findings continuously ac
 - `## Must fix`: verified, and it produces wrong behavior, data loss, or a security hole. Only
   findings you traced or executed yourself belong here. A finding you would not stand behind in
   review belongs elsewhere.
-- `## To confirm`: the reasoning holds but you could not verify it, or it turns on intent only
-  the reader knows. Every finding here must end in a specific question.
-- `## Optional`: real but discretionary: simplification, efficiency, coverage. The reader's
-  call, and fine to decline.
+- `## To confirm`: it turns on intent only the reader knows, or it is a failure you tried to
+  verify and could not. Every finding here must end in a specific question.
+- `## Optional`: real but discretionary: simplification, efficiency, coverage, docs. The
+  reader's call, and fine to decline. A finding that produces wrong behavior is never
+  **Optional**: it is **Must fix** once verified, **To confirm** until then.
+
+**Verify before you settle on To confirm.** If a finding's failure can be shown from code you can
+read or run, trace or run it, then label it. Code outside the `files:` root counts too:
+
+- A dependency missing from the local environment: read its source at the version the lockfile
+  pins, from its repo with
+  `gh api -H 'Accept: application/vnd.github.raw' 'repos/<owner>/<repo>/contents/<path>?ref=<tag>'`.
+- Another repo that reads the change: the steps in "Other repos".
+
+A failure in **To confirm** names what you could not read or run, and why.
 
 Each finding is one block:
 

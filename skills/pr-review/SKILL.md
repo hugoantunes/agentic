@@ -31,7 +31,9 @@ Review code and report every finding in the format of `${CLAUDE_SKILL_DIR}/revie
 2. **Review by `${CLAUDE_SKILL_DIR}/review-rules.md`.** It says how to run `code-review`, which
    checks every review gets (size, ticket, merge, numbering, standards, locks, callers, other
    repos) and the output format. With no effort level in `$ARGUMENTS`, use the `effort:` line in
-   the prep's `## Size`.
+   the prep's `## Size`. On a re-review (`gh api repos/<owner>/<repo>/pulls/<pr>/reviews` lists
+   one by the user), the `commit_id` of the user's latest review is the earlier commit for the
+   rules' Re-review section.
 
 ## Where the output goes
 
@@ -79,7 +81,12 @@ gh api repos/<owner>/<repo>/issues/<pr>/comments --paginate
 
 Skip any finding whose claim text (ignoring its label and `<n>.` number, which shift between
 runs) already appears in any of those bodies. A re-review of the same PR adds only what is new,
-and never restates a finding already posted. If nothing new survives, post no review.
+and never restates a finding already posted. Also skip a finding another reviewer (human or bot)
+already raised: same lines or function, same failure. It still counts in the verdict. If nothing
+new survives, post no review.
+
+List all three again right before posting: other reviewers, bots included, often post while
+this run is still reviewing.
 
 ### Account for every earlier Must fix
 
@@ -122,16 +129,7 @@ because the PR comment loses the heading:
 </comment>
 ````
 
-The label is exactly `[Must fix]`, `[To confirm]` or `[Optional]`. Turn each inline finding into
-a comment object:
-
-```bash
-jq -n --rawfile body <comment body file> \
-      --arg path '<repo-relative path>' \
-      --argjson line <line> \
-      '{path: $path, line: $line, side: "RIGHT", body: $body}' \
-  > <scratchpad>/comment-<n>.json
-```
+The label is exactly `[Must fix]`, `[To confirm]` or `[Optional]`.
 
 The review body is a very short summary of the fixes for the findings posted in this run: a count
 line, then one bullet per finding with its label, its fix in a few words, and its `path:line`.
@@ -150,17 +148,24 @@ one line each instead (see the rules file). `## Withdrawn` comes last.
 
 ### Post the review
 
+Build the payload and post it in this one pipeline, one `--rawfile`/`--arg`/`--argjson` triple
+per inline finding:
+
 ```bash
-jq -s --rawfile body <summary file> \
+jq -n --rawfile body <summary file> \
+      --rawfile c1 <comment 1 body file> --arg p1 '<path 1>' --argjson l1 <line 1> \
+      --rawfile c3 <comment 3 body file> --arg p3 '<path 3>' --argjson l3 <line 3> \
       --arg sha '<the head: sha from the prep, or headRefOid>' \
-      '{body: $body, commit_id: $sha, event: "COMMENT", comments: .}' \
-      <scratchpad>/comment-1.json <scratchpad>/comment-3.json \
+      '{body: $body, commit_id: $sha, event: "COMMENT", comments: [
+         {path: $p1, line: $l1, side: "RIGHT", body: $c1},
+         {path: $p3, line: $l3, side: "RIGHT", body: $c3}]}' \
   | gh api repos/<owner>/<repo>/pulls/<pr>/reviews --input -
 ```
 
-Name each comment file written in this run explicitly, never a glob, which would pick up files
-left by an earlier run in the same session. With no inline findings, use `jq -n` with
-`comments: []` instead. Spell out `<owner>/<repo>` from the PR URL; never rely on `gh` resolving
+Never write the JSON to a file: shell redirects create files outside `Write`, and `jq` has no
+`--output` option. Name each body file written in this run explicitly, never a glob, which would
+pick up files left by an earlier run in the same session. With no inline findings, use
+`comments: []`. Spell out `<owner>/<repo>` from the PR URL; never rely on `gh` resolving
 `{owner}/{repo}` from the working directory, which may not be the PR's repo. Use `--input`, not
 `-f body=...`: `-f` sends every value as a raw string (so `@file` would post the literal path),
 and `-F` coerces types it recognises. The JSON payload sidesteps both.
@@ -177,10 +182,11 @@ The response's `html_url` is the review URL for the terminal index.
 
 Never post `event: "APPROVE"`: every review is `"COMMENT"`, and the user approves by hand. With
 `--approve`, decide whether the PR is **ready for the user to approve** and print the verdict as
-the first terminal line. It is ready when this run has no **Must fix** finding, no earlier
-**Must fix** still stands, and the PR is not held (below). With nothing surviving verification,
-post no GitHub review; the verdict goes only to the terminal. `--no-comment` still skips the
-GitHub review.
+the first terminal line. It is ready when this run has no **Must fix** finding, no
+**To confirm** asks about a possible failure, no earlier **Must fix** still stands, and the PR is
+not held (below). A **To confirm** about intent only does not block it. With nothing surviving
+verification, post no GitHub review; the verdict goes only to the terminal. `--no-comment` still
+skips the GitHub review.
 
 **Held when someone else asked for a fix.** Before deciding, list the review threads and the
 latest review per reviewer:
@@ -198,14 +204,16 @@ The PR is held when any of these is true for an author other than the user (huma
 - a review body or top-level PR comment demands a change and no later commit or reply addresses
   it.
 
-| Outcome                                   | Verdict line                                                                 |
-|-------------------------------------------|------------------------------------------------------------------------------|
-| Ready, no finding                         | `Ready to approve: <PR url> — no findings.`                                  |
-| Ready, only **To confirm** / **Optional** | `Ready to approve: <PR url> — I left <n> comments: <review url>.`            |
-| A **Must fix** found or still standing    | `Not ready: <PR url> — <n> must fix: <review url>.`                          |
-| Held for others' required changes         | `Not ready: <PR url> — open required changes from <login>: <comment links>.` |
+| Outcome                                          | Verdict line                                                                      |
+|--------------------------------------------------|-----------------------------------------------------------------------------------|
+| Ready, no finding                                | `Ready to approve: <PR url> — no findings.`                                       |
+| Ready, only intent **To confirm** / **Optional** | `Ready to approve: <PR url> — I left <n> comments: <review url>.`                 |
+| A **To confirm** asks about a possible failure   | `Answer first: <PR url> — <n> open questions on possible failures: <review url>.` |
+| A **Must fix** found or still standing           | `Not ready: <PR url> — <n> must fix: <review url>.`                               |
+| Held for others' required changes                | `Not ready: <PR url> — open required changes from <login>: <comment links>.`      |
 
 When a run is both held and has a **Must fix**, use the held row and add the must-fix count.
+A `Not ready` row outranks `Answer first`; add the open-question count to it.
 With no review posted in this run, link the earlier review that holds a standing **Must fix**.
 When earlier **Must fix** findings were withdrawn, the second terminal line is
 `Withdrawn: <claim> — <reason>; <claim> — <reason>.`
