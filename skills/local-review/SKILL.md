@@ -1,6 +1,6 @@
 ---
 name: local-review
-description: Review local, not-yet-pushed changes the way pr-review reviews a PR, apply the verified findings to the working tree, then run the project's own quality gates and full test suite, so the user only reads the final diff, commits and pushes. Project-agnostic, it learns each repo's standards, gates and test command at run time. Posts nothing and never commits.
+description: Review local, not-yet-pushed changes the way pr-review reviews a PR, reproduce every possible failure, apply and verify each fix in the working tree, then run the project's own quality gates and full test suite, so the user only reads the final diff, commits and pushes. Project-agnostic, it learns each repo's standards, gates and test command at run time. Posts nothing and never commits.
 argument-hint: "[low|medium|high|xhigh|max] [path] [--branch] [--no-tests]"
 disable-model-invocation: true
 effort: high
@@ -114,8 +114,21 @@ review-watch use for PRs, so a check added there reaches both. Run `code-review`
 
 ## 4. Apply
 
-- Fix every **Must fix** and **Optional** finding. Leave **To confirm** unapplied: it turns on
-  intent only the user knows, so it goes in the report as a question.
+- **Settle every finding before you answer.** Never stop mid-run to ask: the report in step 7
+  is the only answer, and it comes after every fix is applied and verified.
+- **Reproduce each possible failure.** A **To confirm** that asks whether something breaks is
+  not a question for the user: the working tree is here, so prove it. Write a test in the
+  module's style that shows the failure, or run the code path with the project's tools.
+  - It fails: it becomes a **Must fix**. Apply the fix and keep the test.
+  - Running it or re-reading the code shows it can't happen: drop it, `wrong: <why>`.
+  - It can't run locally (CI-only resource, remote service): it stays **To confirm**, naming
+    what blocked it.
+- Fix every **Must fix** and **Optional** finding.
+- **Verify each fix before the next one.** Rerun the test that showed the failure; it must pass
+  now. With no test, trace the failure scenario through the fixed code. A fix that doesn't clear
+  its finding gets at most two more rounds; still failing: `not applied — <what failed>`.
+- **To confirm** left in the report is only: intent only the user knows, a reversal of a settled
+  decision, a fix this step refuses (below), or a failure that can't run locally.
 - Before each fix, re-read the surrounding code and follow the conventions list, so the fix reads
   like the rest of the module.
 - Before a fix that removes, moves or makes conditional a call, or changes a signature or return
@@ -184,7 +197,9 @@ scratchpad (or the system temp directory when there is none) with `Write`:
 - Findings in the "Output format" of `${CLAUDE_SKILL_DIR}/../pr-review/review-rules.md`
   (groups, continuous numbering, finding blocks, `<file context>` from `git diff <base> <before>`,
   the closing `## Checked and clean` line). After each `</comment>`, add a status line:
-  `Status: applied`, `Status: applied + test <path>`, or `Status: not applied — <question>`.
+  `Status: applied, verified by <test path | trace>`, or
+  `Status: not applied — <question | what failed>`. A **To confirm** block names its kind:
+  `intent`, `settled decision`, `refused: <why>`, or `can't run locally: <why>`.
 - `## Dropped`: one line per dropped finding, `<claim> · path:line · <reason>`, where the reason
   is `wrong: …`, `pre-existing`, or `ruled out by <decision>`. Dropped findings get no block in
   the groups above, so every **To confirm** block still ends in a question.
@@ -198,10 +213,10 @@ Print to the terminal only:
 
 ```
 <n> fixes applied — `git diff <before> <after>` shows only this run's changes
-1. <claim> — applied (`path:line`)
-2. <claim> — applied + test (`tests/path`)
+1. <claim> — applied, verified by trace (`path:line`)
+2. <claim> — applied, verified by test (`tests/path`)
 To confirm:
-3. <the question>
+3. <the question> (<intent | settled decision | refused: why | can't run locally: why>)
 Dropped: <n> — <reasons, one line>
 Gates: <name> pass, <name> pre-existing (<one line>), <name> not run (<why>)
 Tests: <passed> passed, <failed> failed, <skipped> skipped in <duration> (<command>)
