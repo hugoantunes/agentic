@@ -117,19 +117,48 @@ Write every body to its own file in the scratchpad and build the JSON with `jq`,
 bodies carry backticks, quotes and newlines and must never be inlined in the shell.
 
 Each inline comment body is the finding's block **without** the `<file context>` section, since
-GitHub already renders the surrounding diff. Prefix the claim line with the finding's group,
-because the PR comment loses the heading:
+GitHub already renders the surrounding diff, followed by a collapsed prompt the author can copy
+into their coding agent. Prefix the claim line with the finding's group, because the PR comment
+loses the heading:
 
-````
+`````
 **[Must fix] 1. <the claim>**
 `<repo-relative path>:<line>` · <category>
 
 <comment>
+
+…
+
+</comment>
+
+<details>
+<summary>Prompt for AI agents</summary>
+
+````text
+Check if this issue is valid — if so, understand the root cause and fix it. If it isn't
+valid, or won't be fixed in this PR, say why instead of changing the code.
+
+At `<repo-relative path>`, line <line>:
+
+<comment>
 …
 </comment>
+
+<file context>
+<the hunk containing that line, with its @@ header>
+</file context>
 ````
 
-The label is exactly `[Must fix]`, `[To confirm]` or `[Optional]`.
+</details>
+`````
+
+The label is exactly `[Must fix]`, `[To confirm]` or `[Optional]`. Keep a blank line after
+`<comment>` and before `</comment>` in the visible part: without it GitHub shows the first
+paragraph as raw text, backticks and all. The prompt repeats the
+`<comment>` section word for word and must stand alone: the agent reading it has the checkout,
+not the PR. Take `<file context>` from the prep's `diff file:` (or `gh pr diff` when there was no
+prep); when the hunk is longer than 40 lines, keep the 40 lines around the anchor line under its
+`@@` header. The prompt's fence must be longer than any run of backticks inside it.
 
 The review body is a very short summary of the fixes for the findings posted in this run: a count
 line, then one bullet per finding with its label, its fix in a few words, and its `path:line`.
@@ -234,4 +263,5 @@ Check if this issue is valid — if so, understand the root cause and fix it.
 
 That line is for pasting a block back to an agent that has not seen the finding. Omit it by
 default: in a normal review the reader is reading your conclusion, and instructing them to
-validate it turns a decision back into an open question. It is never added to a PR comment.
+validate it turns a decision back into an open question. In a PR comment it appears only inside
+the collapsed prompt, whether or not `--handoff` is given.
