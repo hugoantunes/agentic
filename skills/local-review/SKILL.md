@@ -45,7 +45,8 @@ the project's own gates and tests. The working tree is the only output: the user
 
 ## 1. Scope and snapshot
 
-Parse `$ARGUMENTS`: an effort level for `code-review` (none: the `effort:` line in `## Size`), an
+Parse `$ARGUMENTS`: an effort level for `code-review` (none: `xhigh`, whatever the `effort:` line
+in `## Size` says), an
 optional path that narrows the review (gates and tests still cover the whole change),
 `--branch`, `--no-tests`.
 
