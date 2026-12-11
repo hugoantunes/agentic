@@ -210,7 +210,8 @@ the final code.
 - The full suite can't run (prerequisite missing, environment won't start): run the touched
   modules' tests the documented way, and say exactly what ran and what blocked the rest.
 - In-scope failure: fix it, rerun the failing tests and the fast gates; rerun the full suite only
-  when the fix touched code shared beyond those tests.
+  when the fix touched code shared beyond those tests. With `--headless`, always rerun it
+  (Headless mode).
 - Failure outside the scope: rerun that test alone once. Still failing: `pre-existing`; passing:
   `flaky`. Both are inferences; label them so.
 - Record passed, failed and skipped counts, and the duration.
@@ -284,25 +285,36 @@ between the developer and the pull request, usually as `--branch --headless --pl
 Nobody reads this conversation while it runs: the run's last message is its result, and every
 question goes there. Steps 1 to 7 apply, with these changes:
 
-- **Never call AskUserQuestion.** Collect every question step 4 would ask, numbered and in the
-  same standalone form. Settle every other finding first. Then, before step 5, end the run with
+- **Never call AskUserQuestion.** Collect every question step 4 would ask, each as
+  one `questions` object (Result). Settle every other finding first. Then, before step 5, end the run with
   `needs_decision`. The hub writes the user's answer under the plan's `## Decisions` and resumes
   this session with it. Act on each answer as step 4 says, then run steps 5 to 7. No
   **To confirm** block reaches the report.
+- **Behavior the branch chose on purpose is the user's call.** A fix that reverses behavior the
+  branch pins on purpose, where the plan doesn't settle it, is a step 4 question that names both
+  behaviors. The branch pins a behavior when a test it adds asserts it or a commit bullet
+  states it.
 - **Work for the developer.** A finding left `not applied`, or an in-scope gate or test still
   failing after its rounds, goes back to the developer: end with `needs_fix` and list each one
   in `fix_requests`.
 - **A prerequisite that won't start.** When something outside the work stops a gate or the full
   suite (the container runtime, a port another stack holds, the network), don't fall back to the
   touched modules' tests: end with `blocked`. The hub resumes this session when it clears.
+- **The final tree is what passed.** Nobody reads the diff before the hub pushes, so step 6's
+  shortcut doesn't apply: if any file changed after the full suite started, rerun the gates and
+  the full suite once on the final tree before the commit. A narrow fix is no reason to skip
+  the rerun, and a run of the touched modules doesn't replace it. Run the suite with the
+  project's command and no extra flags. If that rerun fails in scope after
+  its rounds, end with `needs_fix`.
 - **Commit the fixes** when the run ends with `done` or `needs_fix`, after the step 7 snapshot.
   When it ends with `needs_decision` or `blocked`, leave them uncommitted: the hub resumes this
   same session on this tree.
   - Stage only the files `git diff --name-only <before> <after>` lists, by path. Never push,
     amend, rebase, reset or switch branches: the hub pushes.
   - Subject: the prefix of the plan header's `title` (`fix/ABC-123:`, or `fix:` with no ticket)
-    and the main fix. Body: one `- ` bullet per applied fix, written for the pull request,
-    because the hub builds the PR body from these lines.
+    and the main fix. Body: one `- ` bullet per applied fix that changes behavior, written for
+    the pull request, because the hub builds the PR body from these lines. No bullets for
+    fixes that only touch tests, types or style.
   - No commit when the run changed nothing.
 - **Result.** Write the report file as step 7 says. The run's last message is the result, not
   the terminal summary. With a JSON schema (`--json-schema`), fill it. Without one, print a
@@ -311,20 +323,27 @@ question goes there. Steps 1 to 7 apply, with these changes:
 ```json
 {
   "status": "done | needs_fix | needs_decision | blocked | failed",
-  "summary": "<one line: what this run did, or why it stopped>",
-  "questions": ["<numbered; each stands on its own: the finding, path:line, the evidence, the options with the recommended one first>"],
+  "summary": "<one line under 200 characters: what this run did, or why it stopped>",
+  "questions": [{"question": "<what to decide: the finding and its path:line>", "evidence": "<what you found and ran>", "options": [{"label": "<1 to 5 words>", "effect": "<what you will do, and what changes>"}], "recommended": "<an option's label>"}],
   "fix_requests": [{"claim": "<finding>", "location": "<path:line>", "evidence": "<what failed, and the command>", "fix": "<what the developer must change>"}],
   "blocked_on": "<what is down and the command that showed it>",
   "planned_tests": [{"item": "<plan item, short>", "test": "<path>::<name>", "verdict": "as planned | missing | weaker | not run | passes on base", "status": "ok | applied | not applied"}],
   "commits": ["<short sha> <subject>"],
   "gates": [{"name": "<gate>", "result": "pass | fail: <error> | pre-existing | regenerated | not run: <reason>"}],
   "tests": "<passed> passed, <failed> failed, <skipped> skipped in <duration> (<command>), or not run: <reason>",
+  "full_suite_on_final_tree": "ran | not run",
   "report": "<absolute path of the report file>"
 }
 ```
 
-- `done`: every finding is applied or dropped, the gates and tests pass or are pre-existing,
-  and the fixes are committed.
+- `done`: every finding is applied or dropped, the gates and the full suite pass or are
+  pre-existing on the tree that is committed, and the fixes are committed.
+  `full_suite_on_final_tree` is `ran` only when the full suite's last run started after the
+  last file change. The hub parks a `done` job that says `not run`.
+- A question: the hub shows it as a menu and records the picked option's `effect` as the
+  decision. `options` holds 2 to 4. `label` names the choice in words, never a letter, and
+  `effect` says what you will do and what changes for the code's users. `recommended` is the
+  label of the option you would pick. Don't hand the user a task inside a question.
 - `needs_fix`: `fix_requests` holds what the developer must change. The fixes that worked are
   committed.
 - `needs_decision`: `questions` holds what only the user can answer.
