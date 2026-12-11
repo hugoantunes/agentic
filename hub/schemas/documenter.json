@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {"type": "string", "enum": ["done", "needs_decision", "blocked", "failed"]},
+    "summary": {"type": "string"},
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "question": {"type": "string"},
+          "evidence": {"type": "string"},
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {"label": {"type": "string"}, "effect": {"type": "string"}},
+              "required": ["label", "effect"]
+            }
+          },
+          "recommended": {"type": "string"}
+        },
+        "required": ["question", "evidence", "options", "recommended"]
+      }
+    },
+    "blocked_on": {"type": "string"},
+    "files": {"type": "array", "items": {"type": "string"}},
+    "commits": {"type": "array", "items": {"type": "string"}},
+    "adrs_read": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["status", "summary", "questions", "blocked_on", "files", "commits", "adrs_read"]
+}

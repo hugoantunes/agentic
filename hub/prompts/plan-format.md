@@ -1,0 +1,31 @@
+# Plan format for the agent hub
+
+A plan handed over with `/handoff` is the spec for the developer, the documenter and the reviewer.
+They run headless and can't ask the planner anything. Each behavior the plan leaves open comes
+back to the user as a question, so settle it here.
+
+## Sections
+
+`/handoff` stops when `## Tests`, `## Decisions` or `## Out of scope` is missing.
+
+- `## Context`: the problem, and the code that causes it as `path:line`.
+- `## Decisions`: a numbered list. Each item is one settled choice and its reason. Write each
+  choice so it reads one way only: name the input and the result, such as "`\"\"` clears the
+  part; `null` clears it too". The agents never reopen an item.
+- `## Out of scope`: what this change must not touch. Write `None.` when there is nothing.
+- `## Implementation`: one subsection per file or step, with the change to make. Line numbers
+  are hints, because code moves.
+- `## Tests`: a numbered list, one behavior per item. Each item gives:
+  - the test file, and the test name when it matters;
+  - what the test asserts, with exact values (status code, message, arguments);
+  - its kind: new, changed, deleted, or unchanged on purpose.
+- `## Verification`: the commands that prove the change. Mark each manual or post-merge step.
+
+## Rules
+
+- Every behavior the change sets is in `## Decisions` or `## Tests`. That includes the edge
+  cases: empty values, `null`, legacy data, and what stays as it is today.
+- Check each planned change against the existing tests of that code. If a planned change
+  contradicts an existing test, the plan says which one changes.
+- Leave out branch, commit, push and pull request steps: the hub does those.
+- Leave out the YAML header: `/handoff` writes it.

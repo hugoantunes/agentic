@@ -1,0 +1,61 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {"type": "string", "enum": ["done", "needs_decision", "blocked", "failed"]},
+    "summary": {"type": "string"},
+    "notes": {"type": "array", "items": {"type": "string"}},
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "question": {"type": "string"},
+          "evidence": {"type": "string"},
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {"label": {"type": "string"}, "effect": {"type": "string"}},
+              "required": ["label", "effect"]
+            }
+          },
+          "recommended": {"type": "string"}
+        },
+        "required": ["question", "evidence", "options", "recommended"]
+      }
+    },
+    "blocked_on": {"type": "string"},
+    "commits": {"type": "array", "items": {"type": "string"}},
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "item": {"type": "string"},
+          "test": {"type": "string"},
+          "result": {"type": "string", "enum": ["pass", "fail", "deleted", "unchanged", "not run"]},
+          "red": {"type": "string", "enum": ["failed first", "shown by mutation", "guard: passes on base", "not shown", "n/a"]}
+        },
+        "required": ["item", "test", "result", "red"]
+      }
+    },
+    "extra_tests": {"type": "array", "items": {"type": "string"}},
+    "replies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"comment": {"type": "string"}, "body": {"type": "string"}},
+        "required": ["comment", "body"]
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "result": {"type": "string"}},
+        "required": ["name", "result"]
+      }
+    }
+  },
+  "required": ["status", "summary", "notes", "questions", "blocked_on", "commits", "tests", "extra_tests", "replies", "checks"]
+}

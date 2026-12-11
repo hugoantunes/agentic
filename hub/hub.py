@@ -1,0 +1,1982 @@
+#!/usr/bin/python3
+"""Run planned jobs through developer, documenter and reviewer spokes, then take each PR to a typed merge.
+
+DESIGN.md next to this script is the spec. The hub has no model. Each step of a job is a spoke: one
+headless `claude -p` run that returns JSON matching its role's schema in schemas/. The hub reads the
+result and picks the next step; spokes never talk to each other.
+
+`run` loops in the background of the control session. Every TICK_SECONDS it writes the heartbeat,
+settles finished spokes, resumes spokes whose block cleared, polls open PRs (every
+GITHUB_POLL_SECONDS) and starts the next step of each job whose repo checkout is free. The other
+subcommands are the control commands: they change state.json under the same lock, and the loop acts
+on the change at its next tick. `merge` alone acts at once, because only the user's typed command
+may merge.
+
+Files under $HUB_HOME (default: this script's folder):
+    state.json            jobs, checkout claims, the pause and usage-limit marks
+    events.log            one line per event; `!` marks the ones for the user, which `watch` prints
+    heartbeat             epoch of the last tick
+    hub.pid               the running loop
+    runs/<job>/           per spoke run its prompt, JSON envelope and stderr; trigger files; drafted
+                          PR replies; the PR body; runs.jsonl with cost and modelUsage per run
+    schemas/<role>.json   the --json-schema of each role
+    prompts/documenter.md the documenter's prompt; until it and its schema exist, documenting is skipped
+
+Usage:
+    hub.py run
+    hub.py enqueue --plan FILE --repo DIR --title TITLE [--base BRANCH]
+    hub.py status
+    hub.py decide ID ANSWER...
+    hub.py go [ID]
+    hub.py pause [ID]
+    hub.py requeue ID
+    hub.py merge ID
+    hub.py watch
+    hub.py statusline
+
+board.py next to this script serves the live board and the searchable history.
+"""
+
+import argparse
+import contextlib
+import fcntl
+import functools
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+import uuid
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import NamedTuple, Optional
+from zoneinfo import ZoneInfo
+
+HUB_HOME = Path(os.environ.get("HUB_HOME") or Path(__file__).resolve().parent)
+STATE_PATH = HUB_HOME / "state.json"
+LOCK_PATH = HUB_HOME / "state.lock"
+EVENTS_PATH = HUB_HOME / "events.log"
+HEARTBEAT_PATH = HUB_HOME / "heartbeat"
+PID_PATH = HUB_HOME / "hub.pid"
+WATCH_OFFSET_PATH = HUB_HOME / "watch.offset"
+RUNS_DIR = HUB_HOME / "runs"
+SCHEMAS_DIR = HUB_HOME / "schemas"
+DOCUMENTER_PROMPT = HUB_HOME / "prompts" / "documenter.md"
+REVIEW_WATCH_PID = Path.home() / ".claude/review-watch/poll.pid"
+CLAUDE = os.environ.get("HUB_CLAUDE") or str(Path.home() / ".local" / "bin" / "claude")
+CLAUDE_PROJECTS = Path(os.environ.get("HUB_CLAUDE_PROJECTS") or Path.home() / ".claude/projects")
+GH = os.environ.get("HUB_GH") or "gh"
+
+
+class Role(NamedTuple):
+    """How one kind of spoke runs."""
+
+    model: str
+    effort: str
+    budget_usd: str
+    timeout_minutes: int
+    advisor: bool
+
+
+ROLES = {
+    "developer": Role("sonnet", "xhigh", "20", 120, advisor=True),
+    "documenter": Role("sonnet", "high", "5", 30, advisor=True),
+    "reviewer": Role("opus", "xhigh", "15", 90, advisor=False),
+}
+ADVISOR_SETTINGS = json.dumps({"advisorModel": "opus"})
+PUBLISH = "publish"
+
+QUEUED, DEVELOPING, DOCUMENTING, REVIEWING = "queued", "developing", "documenting", "reviewing"
+PR_OPEN, READY, DONE, MERGED, WAITING = "pr_open", "ready", "done", "merged", "waiting_on_you"
+ACTIVE = (DEVELOPING, DOCUMENTING, REVIEWING)
+ON_GITHUB = (PR_OPEN, READY, DONE)
+STATUSES = ("done", "needs_fix", "needs_decision", "blocked", "failed")
+USAGE_COUNTERS = (
+    "inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
+    "cacheCreationEphemeral5mInputTokens", "cacheCreationEphemeral1hInputTokens", "thinkingTokens", "webSearchRequests", "costUSD",
+)
+NO_TOTALS = {"cost_usd": 0, "model_usage": {}, "advisor_calls": 0}
+
+MAX_ROUNDS = 2
+MAX_ERRORS = 3
+TICK_SECONDS = 30
+GITHUB_POLL_SECONDS = 90
+STALE_SECONDS = 600
+WATCH_SECONDS = 15
+COMMENT_QUIET_SECONDS = 300
+REVIEW_BOTS = frozenset({"cubic-dev-ai[bot]"})
+NETWORK_RETRY_SECONDS = 120
+KILL_GRACE_SECONDS = 10
+COMMAND_TIMEOUT_SECONDS = 600
+LOG_TAIL_CHARS = 60_000
+PLAIN_QUESTION_CHARS = 4_000
+TRANSCRIPT_CHUNK_BYTES = 65_536
+PROGRESS_CHARS = 70
+BUDGET_EXHAUSTED = "error_max_budget_usd"
+LIMIT_FALLBACK_SECONDS = 3600
+MIN_PAUSE_SECONDS = 600
+NOTICE, INFO = "!", "-"
+
+PR_FIELDS = "state,headRefOid,mergeStateStatus,reviewDecision,statusCheckRollup"
+REBASE_STATES = frozenset({"BEHIND", "DIRTY"})
+FAILED_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"})
+PASSED_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
+STOPWORDS = frozenset("a an and at by for from in is it of on or the to when with".split())
+
+TITLE = re.compile(
+    r"^(?P<type>fix|feat|chore|refactor|docs|test|perf|build|ci|style|revert)"
+    r"(?:/(?P<ticket>[A-Z][A-Z0-9]*-\d+))?: (?P<subject>\S.*)$"
+)
+HEADER = re.compile(r"\A---\n.*?\n---\n+", re.S)
+GITHUB_REMOTE = re.compile(r"github\.com[:/](?P<slug>[\w.-]+/[\w.-]+?)(?:\.git)?/?$")
+ACTIONS_RUN = re.compile(r"/actions/runs/(\d+)")
+COMMENT_ID = re.compile(r"(\d+)\D*$")
+PR_EXTRAS = {"waiting_on": list, "updated": bool, "bot_comments": dict}
+THREADS_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { "
+    "pullRequest(number: $number) { reviewThreads(first: 100) { nodes { id isResolved "
+    "comments(first: 50) { nodes { url author { login } } } } } } } }"
+)
+RESOLVE_MUTATION = (
+    "mutation($thread: ID!, $body: String!) { "
+    "addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body}) { comment { id } } "
+    "resolveReviewThread(input: {threadId: $thread}) { thread { id } } }"
+)
+BOT_NOISE = (
+    re.compile(r"<!--.*?-->", re.S),
+    re.compile(r"<details>\s*<summary>Prompt for AI agents.*?</details>", re.S),
+    re.compile(r"<a\b[^>]*>\s*<picture>.*?</picture>\s*</a>", re.S),
+    re.compile(r"<sub>.*?</sub>", re.S),
+)
+ANSWER_PART = re.compile(r"(\d+)\s*:\s*(.*?)\s*(?=;\s*\d+\s*:|$)", re.S)
+NETWORK_WORDS = re.compile(r"network|connection|dns|resolve|unreachable|timed? ?out|\b50[234]\b", re.I)
+LIMIT_HIT = re.compile(r"hit your [\w -]*limit|limit reached", re.I)
+RESETS_AT = re.compile(r"\bresetsAt\W{1,4}(\d{10})\b")
+RESETS_CLOCK = re.compile(
+    r"resets (?:at )?(?:(?P<month>[A-Z][a-z]{2}) (?P<day>\d{1,2}),? (?:at )?)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<meridiem>[ap]m)\s*\((?P<zone>[^)]+)\)",
+    re.I,
+)
+
+STOP = {"signal": ""}
+PROCESSES = {}
+
+
+class HubError(Exception):
+    """A command the current state does not allow; its text is the whole message for the user."""
+
+
+class Feedback(NamedTuple):
+    """One PR problem for the developer: its label, the tdd-ticket trigger, and the PR marks to record once acted on."""
+
+    label: str
+    args: tuple
+    marks: tuple
+
+
+def now() -> float:
+    return time.time()
+
+
+def clock(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch).strftime("%a %H:%M")
+
+
+def minutes(seconds: float) -> str:
+    return f"{max(0, int(seconds // 60))} min"
+
+
+def one_line(text, limit: int = 500) -> str:
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def last_line(text: str) -> str:
+    lines = (text or "").strip().splitlines()
+    return lines[-1][:300] if lines else ""
+
+
+def iso_epoch(text: Optional[str]) -> float:
+    with contextlib.suppress(TypeError, ValueError):
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    return 0.0
+
+
+def read_text(path: str) -> str:
+    file = Path(path)
+    return file.read_text(errors="replace") if file.exists() else ""
+
+
+def log(text: str) -> None:
+    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {text}", flush=True)
+
+
+def event(subject: str, text: str, notice: bool = False) -> None:
+    """Append one line to events.log and print it; a notice (`!`) is one the control session shows the user."""
+    line = f"{datetime.now():%Y-%m-%d %H:%M:%S} {NOTICE if notice else INFO} {subject}: {one_line(text, 800)}"
+    HUB_HOME.mkdir(parents=True, exist_ok=True)
+    with EVENTS_PATH.open("a") as events:
+        events.write(line + "\n")
+    print(line, flush=True)
+
+
+def describe(error: BaseException) -> str:
+    if isinstance(error, subprocess.CalledProcessError):
+        command = " ".join(map(str, error.cmd))[:200]
+        return f"{command} failed: {last_line(error.stderr or error.stdout or '')}"
+    return f"{type(error).__name__}: {error}"
+
+
+def run_command(args: list, cwd: Optional[str] = None, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=check, timeout=COMMAND_TIMEOUT_SECONDS
+    )
+
+
+def git(repo: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return run_command(["git", *args], cwd=repo, check=check)
+
+
+def git_out(repo: str, *args: str) -> str:
+    return git(repo, *args).stdout.strip()
+
+
+def dirty(repo: str) -> bool:
+    return bool(git_out(repo, "status", "--porcelain"))
+
+
+def gh(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return run_command([GH, *args], check=check)
+
+
+def gh_json(*args: str):
+    return json.loads(gh(*args).stdout)
+
+
+def gh_items(path: str) -> list:
+    """Every item of a paginated GitHub REST list; --jq prints one JSON object per line across all pages."""
+    output = gh("api", "--paginate", path, "--jq", ".[]").stdout
+    return [json.loads(line) for line in output.splitlines() if line.strip()]
+
+
+@functools.cache
+def github_login() -> str:
+    return gh_json("api", "user")["login"]
+
+
+def limit_reset(text: str) -> float:
+    """When a limit resets: its resetsAt epoch, else its 'resets 7:50pm (Europe/Berlin)' clock, else an hour from now; never sooner than MIN_PAUSE_SECONDS."""
+    moment = now()
+    epoch = RESETS_AT.search(text)
+    clock_match = RESETS_CLOCK.search(text)
+    reset = moment + LIMIT_FALLBACK_SECONDS
+    if epoch:
+        reset = float(epoch[1])
+    elif clock_match:
+        with contextlib.suppress(KeyError, ValueError):
+            reset = clock_reset(clock_match)
+    return max(reset, moment + MIN_PAUSE_SECONDS)
+
+
+def clock_reset(match: re.Match) -> float:
+    """The next time the matched clock reads in its zone; a named date in the past by months means next year."""
+    current = datetime.now(ZoneInfo(match["zone"].strip()))
+    hour = int(match["hour"]) % 12 + (12 if match["meridiem"].lower() == "pm" else 0)
+    moment = {"hour": hour, "minute": int(match["minute"] or 0), "second": 0, "microsecond": 0}
+    if not match["month"]:
+        reset = current.replace(**moment)
+        return (reset if reset > current else reset + timedelta(days=1)).timestamp()
+    month = datetime.strptime(match["month"], "%b").month
+    reset = current.replace(month=month, day=int(match["day"]), **moment)
+    if reset < current - timedelta(days=180):
+        reset = reset.replace(year=current.year + 1)
+    return reset.timestamp()
+
+
+def empty_state() -> dict:
+    return {"jobs": {}, "checkouts": {}, "paused": False, "limit_until": 0, "last_github_poll": 0}
+
+
+def questions_as_text(hold: dict) -> None:
+    """Turn a hold whose questions an older hub kept as objects into text questions with their `asks`."""
+    asked = hold["questions"]
+    if not any(isinstance(question, dict) for question in asked):
+        return
+    hold["asks"] = [question for question in asked if isinstance(question, dict)]
+    hold["questions"] = [question_text(number, question) for number, question in enumerate(asked, 1)]
+
+
+def load_state() -> dict:
+    if not STATE_PATH.exists():
+        return empty_state()
+    state = empty_state() | json.loads(STATE_PATH.read_text())
+    for job in state["jobs"].values():
+        if job.get("hold") and job["hold"]["kind"] == "decision":
+            questions_as_text(job["hold"])
+    return state
+
+
+def save_state(state: dict) -> None:
+    temporary = STATE_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, indent=2) + "\n")
+    temporary.replace(STATE_PATH)
+
+
+@contextlib.contextmanager
+def locked_state():
+    """Hold the state lock, yield the state, and save it when the block ends without raising."""
+    HUB_HOME.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_state()
+        yield state
+        save_state(state)
+
+
+def find_job(state: dict, job_id: str) -> dict:
+    for key, job in state["jobs"].items():
+        if key.lower() == job_id.lower():
+            return job
+    raise HubError(f"no job {job_id}; `status` lists them")
+
+
+def ordered_jobs(state: dict) -> list:
+    """Open jobs: those with a PR first, so finishing work gets a checkout before new work; then oldest first."""
+    open_jobs = [job for job in state["jobs"].values() if job["state"] != MERGED]
+    return sorted(open_jobs, key=lambda job: (job["pr"] is None, job["created"]))
+
+
+def run_dir(job: dict) -> Path:
+    path = RUNS_DIR / job["id"]
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def trigger_path(job: dict, name: str) -> Path:
+    """A file for the job's next spoke run, numbered like that run's own files."""
+    return run_dir(job) / f"{job['seq'] + 1:02d}-{name}"
+
+
+def checkout_free(state: dict, job: dict) -> bool:
+    return state["checkouts"].get(job["repo_path"]) in (None, job["id"])
+
+
+def claim_checkout(state: dict, job: dict) -> None:
+    state["checkouts"][job["repo_path"]] = job["id"]
+
+
+def release_checkout(state: dict, job: dict) -> None:
+    if state["checkouts"].get(job["repo_path"]) == job["id"]:
+        del state["checkouts"][job["repo_path"]]
+
+
+def spoke_run(role: str, *args: str) -> dict:
+    return {"role": role, "args": list(args), "resume": ""}
+
+
+def resume_run(job: dict, prompt: str) -> dict:
+    return {"role": job["session"]["role"], "args": [], "resume": prompt}
+
+
+def publish_run() -> dict:
+    return {"role": PUBLISH, "args": [], "resume": ""}
+
+
+def advance(job: dict, step: tuple) -> None:
+    job["state"], job["next_run"] = step
+
+
+def go_effect(run: Optional[dict]) -> str:
+    if not run:
+        return "continues"
+    if run["resume"]:
+        return f"resumes the {run['role']} session"
+    if run["role"] == PUBLISH:
+        return "pushes and opens or updates the PR"
+    return f"runs the {run['role']}" + (f" with {' '.join(run['args'])}" if run["args"] else "")
+
+
+def wait_on_you(job: dict, reason: str, step: tuple) -> None:
+    """Park the job until the user acts: `go` takes `step`, `requeue` starts over."""
+    next_state, next_run = step
+    job["waiting"] = {"reason": reason, "from": job["state"], "next_state": next_state, "next_run": next_run, "since": now()}
+    job["state"] = WAITING
+    job["next_run"] = None
+    event(job["id"], f"waiting on you: {reason}. `go {job['id']}` {go_effect(next_run)}; `requeue {job['id']}` starts over", notice=True)
+
+
+def schema_path(role: str) -> Path:
+    return SCHEMAS_DIR / f"{role}.json"
+
+
+def documenter_ready() -> bool:
+    return DOCUMENTER_PROMPT.exists() and schema_path("documenter").exists()
+
+
+def fill(template: str, job: dict) -> str:
+    values = {"plan": job["plan"], "repo": job["repo_path"], "branch": job["branch"], "base": job["base"], "title": job["title"], "id": job["id"]}
+    for key, value in values.items():
+        template = template.replace("{" + key + "}", value)
+    return template
+
+
+def spoke_prompt(job: dict, run: dict) -> str:
+    """The prompt each role starts with, per DESIGN.md's spoke invocations; a resume sends only its message."""
+    if run["resume"]:
+        return run["resume"]
+    if run["role"] == "developer":
+        return " ".join(["/tdd-ticket", "--plan", job["plan"], *run["args"]])
+    if run["role"] == "reviewer":
+        return f"/local-review --branch --headless --plan {job['plan']}"
+    return fill(DOCUMENTER_PROMPT.read_text(), job)
+
+
+def spoke_command(job: dict, role: str, session_flags: list) -> list:
+    """The claude -p command line; --add-dir takes several values, so another flag follows it."""
+    profile = ROLES[role]
+    schema = json.dumps(json.loads(schema_path(role).read_text()))
+    command = [
+        CLAUDE, "-p", "--add-dir", str(run_dir(job)), str(Path(job["plan"]).parent),
+        "--output-format", "json", "--json-schema", schema,
+        "--permission-mode", "auto", "--permission-prompts", "none",
+        "--model", profile.model, "--effort", profile.effort, "--max-budget-usd", profile.budget_usd,
+        *session_flags,
+    ]
+    if profile.advisor:
+        command += ["--settings", ADVISOR_SETTINGS]
+    return command
+
+
+def start_spoke(job: dict, run: dict) -> None:
+    """Start the run's spoke in the job's repo with its prompt on stdin; a fresh run gets a new session id, a resume reuses the last one."""
+    role = run["role"]
+    session_id = job["session"]["session_id"] if run["resume"] else str(uuid.uuid4())
+    session_flags = ["--resume", session_id] if run["resume"] else ["--session-id", session_id]
+    job["seq"] += 1
+    stem = f"{job['seq']:02d}-{role}"
+    prompt_path = run_dir(job) / f"{stem}.prompt.txt"
+    output_path = run_dir(job) / f"{stem}.out.json"
+    errors_path = run_dir(job) / f"{stem}.err.log"
+    prompt_path.write_text(spoke_prompt(job, run) + "\n")
+    command = spoke_command(job, role, session_flags)
+    with prompt_path.open() as stdin, output_path.open("w") as stdout, errors_path.open("w") as stderr:
+        process = subprocess.Popen(command, cwd=job["repo_path"], stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True)
+    PROCESSES[job["id"]] = process
+    started = now()
+    totals = job["session"].get("totals", NO_TOTALS) if run["resume"] else NO_TOTALS
+    job["next_run"] = None
+    job["session"] = {"role": role, "session_id": session_id, "totals": totals}
+    job["spoke"] = {
+        "role": role, "session_id": session_id, "seq": job["seq"], "pid": process.pid, "resumed": bool(run["resume"]),
+        "started": started, "deadline": started + ROLES[role].timeout_minutes * 60,
+        "output": str(output_path), "errors": str(errors_path),
+    }
+    with_args = f" with {' '.join(run['args'])}" if run["args"] else ""
+    event(job["id"], f"{role} {'resumed' if run['resume'] else 'started'}{with_args} (session {session_id})")
+
+
+def session_process_alive(pid: int, session_id: str) -> bool:
+    """A pid recorded by an earlier hub run still names this spoke only while its command line carries the session id."""
+    command = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+    return session_id in command
+
+
+def spoke_alive(job: dict) -> bool:
+    process = PROCESSES.get(job["id"])
+    if process:
+        return process.poll() is None
+    return session_process_alive(job["spoke"]["pid"], job["spoke"]["session_id"])
+
+
+def stop_spoke(job: dict) -> None:
+    """Stop the spoke's process group: SIGTERM, then SIGKILL once KILL_GRACE_SECONDS pass."""
+    pid = job["spoke"]["pid"]
+    for signum in (signal.SIGTERM, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signum)
+        deadline = time.monotonic() + KILL_GRACE_SECONDS
+        while spoke_alive(job) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if not spoke_alive(job):
+            break
+    PROCESSES.pop(job["id"], None)
+
+
+def spoke_result(job: dict) -> Optional[dict]:
+    """The finished spoke's result, a failure once it passes its timeout, or None while it still runs."""
+    spoke = job["spoke"]
+    if spoke_alive(job):
+        if now() < spoke["deadline"]:
+            return None
+        stop_spoke(job)
+        return {"status": "failed", "summary": f"no result after {ROLES[spoke['role']].timeout_minutes} minutes; the hub stopped it"}
+    process = PROCESSES.pop(job["id"], None)
+    returncode = process.returncode if process else None
+    return classify(read_text(spoke["output"]), read_text(spoke["errors"]), returncode)
+
+
+def session_output(stdout: str) -> dict:
+    with contextlib.suppress(ValueError):
+        output = json.loads(stdout)
+        if isinstance(output, dict):
+            return output
+    return {}
+
+
+def advisor_call_ids(line: str) -> set:
+    content = (session_output(line).get("message") or {}).get("content")
+    if not isinstance(content, list):
+        return set()
+    return {
+        item.get("id") for item in content
+        if isinstance(item, dict) and item.get("type") == "server_tool_use" and item.get("name") == "advisor"
+    }
+
+
+def advisor_calls(session_id: str) -> int:
+    """The session's advisor calls so far, from its transcript: the envelope's usage covers only the last turn."""
+    calls = set()
+    for transcript in CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl"):
+        for line in read_text(str(transcript)).splitlines():
+            calls |= advisor_call_ids(line)
+    return len(calls)
+
+
+def usage_delta(current: dict, before: dict) -> dict:
+    """Each model's usage in one run: the session's counters now minus after the previous run; models with none are left out."""
+    delta = {}
+    for model, numbers in current.items():
+        previous = before.get(model) or {}
+        counted = {key: round(numbers[key] - previous.get(key, 0), 6) for key in USAGE_COUNTERS if key in numbers}
+        if any(counted.values()):
+            delta[model] = {**numbers, **counted}
+    return delta
+
+
+def run_share(job: dict, result: dict) -> dict:
+    """The run's own cost, model usage and advisor calls.
+
+    A resumed session's envelope reports the whole session's cost and modelUsage, and its transcript holds every
+    earlier advisor call, so the hub keeps the session's totals and subtracts them. A run with no envelope
+    (timeout, crash) leaves the totals as they were; the next resume's share then includes its spend.
+    """
+    session = job["session"]
+    before = session.get("totals", NO_TOTALS)
+    if not result.get("model_usage"):
+        return {**result, "cost_usd": 0, "model_usage": {}, "advisor_calls": 0}
+    totals = {"cost_usd": result["cost_usd"], "model_usage": result["model_usage"], "advisor_calls": advisor_calls(session["session_id"])}
+    session["totals"] = totals
+    return {
+        **result,
+        "cost_usd": round(totals["cost_usd"] - before["cost_usd"], 6),
+        "model_usage": usage_delta(totals["model_usage"], before["model_usage"]),
+        "advisor_calls": max(totals["advisor_calls"] - before["advisor_calls"], 0),
+    }
+
+
+def classify(stdout: str, stderr: str, returncode: Optional[int]) -> dict:
+    """Turn a spoke's envelope into its result: the structured output, a usage-limit block, or a failure."""
+    envelope = session_output(stdout)
+    metrics = {"cost_usd": envelope.get("total_cost_usd") or 0, "model_usage": envelope.get("modelUsage") or {}}
+    if envelope.get("subtype") == BUDGET_EXHAUSTED:
+        return {"status": "failed", "summary": "stopped at its budget cap", **metrics}
+    text = envelope.get("result") or ("" if envelope else stdout)
+    for source in (text, stderr):
+        if LIMIT_HIT.search(source or ""):
+            reset = limit_reset(f"{stdout}\n{stderr}")
+            return {"status": "blocked", "summary": last_line(source), "blocked_on": f"usage limit: {last_line(source)}", "resume_at": reset, **metrics}
+    result = envelope.get("structured_output")
+    if isinstance(result, dict) and result.get("status") in STATUSES:
+        return {**result, **metrics}
+    summary = last_line(text) or last_line(stderr) or f"exit status {returncode}"
+    return {"status": "failed", "summary": summary, **metrics}
+
+
+def record_run(job: dict, spoke: dict, result: dict) -> None:
+    """Append the run's cost, advisor calls and modelUsage to runs.jsonl, for the trial's measurements."""
+    entry = {
+        "job": job["id"], "seq": spoke["seq"], "role": spoke["role"], "session_id": spoke["session_id"],
+        "resumed": spoke["resumed"], "started": spoke["started"], "ended": now(), "status": result["status"],
+        "summary": result.get("summary", ""), "cost_usd": result.get("cost_usd", 0),
+        "advisor_calls": result.get("advisor_calls", 0), "model_usage": result.get("model_usage", {}),
+    }
+    with (run_dir(job) / "runs.jsonl").open("a") as runs:
+        runs.write(json.dumps(entry) + "\n")
+
+
+def settle(state: dict, job: dict, result: dict) -> None:
+    spoke = job["spoke"]
+    job["spoke"] = None
+    result = run_share(job, result)
+    role = spoke["role"]
+    cost = float(result.get("cost_usd") or 0)
+    job["cost_usd"] = round(job["cost_usd"] + cost, 4)
+    record_run(job, spoke, result)
+    advisor = f", {result['advisor_calls']} advisor calls" if result.get("advisor_calls") else ""
+    event(job["id"], f"{role} {result['status']} after {minutes(now() - spoke['started'])}, ${cost:.2f}{advisor}: {result.get('summary', '')}")
+    if result["status"] in ("done", "needs_fix"):
+        job["network_retried"] = False
+    SETTLERS[result["status"]](state, job, role, result)
+
+
+def step_after(job: dict) -> tuple:
+    """The stage and run that follow a finished step of the job's current stage."""
+    if job["state"] == REVIEWING:
+        return REVIEWING, publish_run()
+    if job["state"] == DEVELOPING and documenter_ready():
+        return DOCUMENTING, spoke_run("documenter")
+    return REVIEWING, spoke_run("reviewer")
+
+
+def clean_after(job: dict, role: str, step: tuple) -> bool:
+    """A spoke that ends with done or needs_fix has committed its work; leftovers park the job."""
+    if not dirty(job["repo_path"]):
+        return True
+    wait_on_you(job, f"the {role} left uncommitted changes in {job['repo_path']}; commit or discard them", step)
+    return False
+
+
+def on_done(state: dict, job: dict, role: str, result: dict) -> None:
+    if result.get("replies"):
+        keep_replies(job, result["replies"])
+    if result.get("report"):
+        keep_report(job, result["report"])
+    if job["state"] == DEVELOPING and not documenter_ready():
+        event(job["id"], "documenter skipped: prompts/documenter.md or schemas/documenter.json is missing (build list item 4)", notice=True)
+    step = step_after(job)
+    if not clean_after(job, role, step):
+        return
+    if role == "reviewer" and result.get("full_suite_on_final_tree") == "not run":
+        tests = one_line(result.get("tests", ""), 300)
+        wait_on_you(job, f"the reviewer returned done, but the full suite did not run on the committed tree ({tests})", step)
+        return
+    advance(job, step)
+
+
+def keep_report(job: dict, report: str) -> None:
+    """Copy the reviewer's report from its session scratchpad into the job's run folder, where a reboot can't clear it."""
+    source = Path(report)
+    kept = run_dir(job) / f"{job['seq']:02d}-review.md"
+    if source.is_file():
+        shutil.copyfile(source, kept)
+    event(job["id"], f"review report: {kept if source.is_file() else report}")
+
+
+def fix_requests_text(result: dict) -> str:
+    lines = [f"# Reviewer findings: {result.get('summary', '')}", ""]
+    for number, request in enumerate(result.get("fix_requests") or [], 1):
+        lines += [
+            f"{number}. {request.get('claim', '')} (`{request.get('location', '')}`)",
+            f"   - Evidence: {request.get('evidence', '')}",
+            f"   - Fix: {request.get('fix', '')}",
+            "",
+        ]
+    if result.get("report"):
+        lines.append(f"Full review report: {result['report']}")
+    return "\n".join(lines) + "\n"
+
+
+def on_needs_fix(state: dict, job: dict, role: str, result: dict) -> None:
+    if role != "reviewer":
+        on_failed(state, job, role, {"summary": f"the {role} returned needs_fix, which only the reviewer may return"})
+        return
+    if result.get("report"):
+        keep_report(job, result["report"])
+    findings = trigger_path(job, "findings.md")
+    findings.write_text(fix_requests_text(result))
+    step = (DEVELOPING, spoke_run("developer", "--findings", str(findings)))
+    if not clean_after(job, role, step):
+        return
+    if job["rounds"]["review"] >= MAX_ROUNDS:
+        wait_on_you(job, f"the reviewer still asks for fixes after {MAX_ROUNDS} developer rounds ({findings})", step)
+        return
+    job["rounds"]["review"] += 1
+    advance(job, step)
+
+
+def question_text(number: int, question) -> str:
+    """One question as text: a structured question with its evidence and options, or an older session's plain string."""
+    if not isinstance(question, dict):
+        return str(question)
+    options = "; ".join(f"({option.get('label', '')}) {option.get('effect', '')}" for option in question.get("options") or [])
+    parts = [
+        f"{number}. {question.get('question', '')}",
+        f"Evidence: {question['evidence']}" if question.get("evidence") else "",
+        f"Options: {options}" if options else "",
+        f"Recommended: {question['recommended']}" if question.get("recommended") else "",
+    ]
+    return " ".join(filter(None, parts))
+
+
+def structured_asks(hold: dict) -> list:
+    """The hold's questions as the agent's objects, or [] when any of them came as plain text."""
+    asks = hold.get("asks") or []
+    return asks if len(asks) == len(hold["questions"]) else []
+
+
+def on_needs_decision(state: dict, job: dict, role: str, result: dict) -> None:
+    asked = result.get("questions") or [result.get("summary", "")]
+    questions = [question_text(number, question) for number, question in enumerate(asked, 1)]
+    asks = [question for question in asked if isinstance(question, dict)]
+    job["hold"] = {"kind": "decision", "questions": questions, "asks": asks, "since": now()}
+    short = [question.get("question", "") if isinstance(question, dict) else question for question in asked]
+    event(job["id"], f"the {role} asks: {' | '.join(short)} — answer with `decide {job['id']} <answer>`", notice=True)
+
+
+def block_kind(result: dict) -> str:
+    detail = f"{result.get('blocked_on', '')} {result.get('summary', '')}"
+    if result.get("resume_at") or LIMIT_HIT.search(detail):
+        return "usage_limit"
+    if "docker" in detail.lower():
+        return "docker"
+    if NETWORK_WORDS.search(detail):
+        return "network"
+    return "other"
+
+
+def block_plan(job: dict, hold: dict) -> str:
+    if hold["on"] == "usage_limit":
+        return f"No spoke starts before {clock(hold['resume_at'])}; then it resumes."
+    if hold["on"] == "docker":
+        return "It resumes when `docker info` answers."
+    if hold["on"] == "network" and not job["network_retried"]:
+        return f"It retries once in {NETWORK_RETRY_SECONDS // 60} min."
+    return f"`go {job['id']}` resumes it."
+
+
+def on_blocked(state: dict, job: dict, role: str, result: dict) -> None:
+    kind = block_kind(result)
+    hold = {"kind": "blocked", "on": kind, "detail": result.get("blocked_on") or result.get("summary", ""), "since": now(), "resume_at": 0}
+    if kind == "usage_limit":
+        hold["resume_at"] = result.get("resume_at") or now() + LIMIT_FALLBACK_SECONDS
+        state["limit_until"] = max(state["limit_until"], hold["resume_at"])
+    job["hold"] = hold
+    event(job["id"], f"the {role} is blocked: {hold['detail']}. {block_plan(job, hold)}", notice=True)
+
+
+def on_failed(state: dict, job: dict, role: str, result: dict) -> None:
+    summary = result.get("summary", "")
+    resume = resume_run(job, f"Your previous run ended without a result: {summary}\n\nContinue from where you stopped, then return the result.")
+    wait_on_you(job, f"the {role} failed: {summary}", (job["state"], resume))
+
+
+SETTLERS = {
+    "done": on_done,
+    "needs_fix": on_needs_fix,
+    "needs_decision": on_needs_decision,
+    "blocked": on_blocked,
+    "failed": on_failed,
+}
+
+
+def plural(number: int, noun: str) -> str:
+    return f"{number} {noun}" + ("" if number == 1 else "s")
+
+
+def pr_record(job: dict) -> dict:
+    """The job's PR record, with the keys a record written by an older hub lacks."""
+    pr = job["pr"]
+    for key, make in PR_EXTRAS.items():
+        pr.setdefault(key, make())
+    return pr
+
+
+def comment_id(text: str) -> str:
+    """The number a comment's URL or id ends with, so a reply can name its comment either way."""
+    match = COMMENT_ID.search(text)
+    return match[1] if match else text.strip()
+
+
+def keep_replies(job: dict, replies: list) -> None:
+    """Hold the replies to review-bot comments for the hub to post after the push; the rest are drafts for the user."""
+    pending = pr_record(job)["bot_comments"] if job["pr"] else {}
+    drafts = []
+    for reply in replies:
+        named = comment_id(reply.get("comment") or "")
+        url = next((url for url in pending if comment_id(url) == named), None)
+        if url:
+            pending[url] = (reply.get("body") or "").strip()
+        else:
+            drafts.append(reply)
+    if drafts:
+        write_replies(job, drafts)
+
+
+def write_replies(job: dict, replies: list) -> None:
+    number = job["pr"]["number"] if job["pr"] else "?"
+    path = run_dir(job) / f"{job['seq']:02d}-replies.md"
+    lines = [f"# Drafted replies for PR #{number}", "", "Send each one yourself; the hub posts nothing.", ""]
+    for reply in replies:
+        lines += [f"## {reply.get('comment', '')}", "", (reply.get("body") or "").strip(), ""]
+    path.write_text("\n".join(lines))
+    event(job["id"], f"{len(replies)} drafted PR replies to send: {path}", notice=True)
+
+
+def docker_answers() -> bool:
+    try:
+        return subprocess.run(["docker", "info"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def block_cleared(state: dict, job: dict, hold: dict) -> bool:
+    """Whether the hub itself can confirm the block is gone: a limit reset, Docker answering, or the one network retry."""
+    if hold["on"] == "usage_limit":
+        return now() >= max(hold["resume_at"], state["limit_until"])
+    if hold["on"] == "docker":
+        return docker_answers()
+    if hold["on"] == "network":
+        return not job["network_retried"] and now() >= hold["since"] + NETWORK_RETRY_SECONDS
+    return False
+
+
+def settle_spoke(state: dict, job: dict) -> None:
+    if not job["spoke"]:
+        return
+    result = spoke_result(job)
+    if result is not None:
+        settle(state, job, result)
+
+
+def clear_block(state: dict, job: dict) -> None:
+    hold = job["hold"]
+    if not hold or hold["kind"] != "blocked" or job["paused"] or not block_cleared(state, job, hold):
+        return
+    job["hold"] = None
+    if hold["on"] == "network":
+        job["network_retried"] = True
+    job["next_run"] = resume_run(job, f"The block is cleared ({hold['detail']}). Continue from where you stopped, then return the result.")
+    event(job["id"], f"block cleared ({hold['on']}); resuming the {job['session']['role']}")
+
+
+def switch_to_branch(job: dict) -> None:
+    repo, branch, base = job["repo_path"], job["branch"], job["base"]
+    if git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0:
+        git(repo, "switch", "--quiet", branch)
+        return
+    git(repo, "fetch", "--quiet", "origin", base)
+    git(repo, "switch", "--quiet", "--no-track", "--create", branch, f"origin/{base}")
+    event(job["id"], f"created {branch} from origin/{base} in {repo}")
+
+
+def take_remote_commits(job: dict) -> str:
+    """Fast-forward onto commits others pushed to the PR branch and lease the next push on that head; return what blocks it, or ""."""
+    repo, branch = job["repo_path"], job["branch"]
+    git(repo, "fetch", "--quiet", "origin", branch)
+    remote = git_out(repo, "rev-parse", f"refs/remotes/origin/{branch}")
+    if git(repo, "merge-base", "--is-ancestor", remote, "HEAD", check=False).returncode != 0:
+        if dirty(repo):
+            return f"origin/{branch} has commits the local branch lacks, and {repo} has uncommitted changes"
+        if git(repo, "merge", "--quiet", "--ff-only", remote, check=False).returncode != 0:
+            return f"local {branch} and origin/{branch} diverged; reconcile them"
+        event(job["id"], f"took the new commits on origin/{branch}")
+    job["pushed_sha"] = remote
+    return ""
+
+
+def prepare_checkout(job: dict, fresh: bool) -> str:
+    """Put the repo checkout on the job's branch; return what blocks that, or "".
+
+    Switching needs a clean tree. A fresh run on a job with a PR first takes the commits others
+    pushed to its branch. A resumed run stays on the tree its session left.
+    """
+    repo = job["repo_path"]
+    current = git_out(repo, "branch", "--show-current")
+    if current != job["branch"]:
+        if dirty(repo):
+            return f"uncommitted changes in {repo} on {current or 'a detached HEAD'}"
+        switch_to_branch(job)
+    if fresh and job["pr"]:
+        return take_remote_commits(job)
+    return ""
+
+
+def push(job: dict) -> str:
+    """Push the branch only if origin still holds what the hub last saw there (nothing, before the first push); return the error, or ""."""
+    repo, branch = job["repo_path"], job["branch"]
+    head = git_out(repo, "rev-parse", "HEAD")
+    lease = f"--force-with-lease=refs/heads/{branch}:{job['pushed_sha']}"
+    pushed = git(repo, "push", "--quiet", lease, "origin", f"{branch}:refs/heads/{branch}", check=False)
+    if pushed.returncode:
+        return last_line(pushed.stderr) or f"exit status {pushed.returncode}"
+    job["pushed_sha"] = head
+    return ""
+
+
+def branch_bullets(repo: str, base: str) -> list:
+    bodies = git_out(repo, "log", "--reverse", "--format=%b", f"origin/{base}..HEAD")
+    return [line.rstrip() for line in bodies.splitlines() if line.startswith("- ")]
+
+
+def pr_bullets(job: dict) -> list:
+    commits = gh_json("pr", "view", str(job["pr"]["number"]), "--repo", job["slug"], "--json", "commits")["commits"]
+    return [line.rstrip() for commit in commits for line in (commit.get("messageBody") or "").splitlines() if line.startswith("- ")]
+
+
+def write_body(job: dict, bullets: list) -> Path:
+    """The PR and squash body: the commits' `- ` bullets, or the title's subject when there are none."""
+    path = run_dir(job) / "pr-body.md"
+    subject = job["title"].split(": ", 1)[1]
+    path.write_text("\n".join(bullets or [f"- {subject}"]) + "\n")
+    return path
+
+
+def open_pr(job: dict, body: Path) -> str:
+    created = gh(
+        "pr", "create", "--repo", job["slug"], "--base", job["base"], "--head", job["branch"],
+        "--title", job["title"], "--body-file", str(body), check=False,
+    )
+    if created.returncode:
+        return last_line(created.stderr) or f"exit status {created.returncode}"
+    url = last_line(created.stdout)
+    job["pr"] = {"number": int(url.rstrip("/").rsplit("/", 1)[1]), "url": url, "head": "", "ready_sha": "", "seen": [], "reruns": {}, "handled": [], "note": ""}
+    event(job["id"], f"opened PR #{job['pr']['number']}: {url}", notice=True)
+    return ""
+
+
+def publish(state: dict, job: dict) -> None:
+    """Push the reviewed branch, then open its PR or refresh the PR's body; the job then waits on GitHub."""
+    repo, base = job["repo_path"], job["base"]
+    step = (REVIEWING, publish_run())
+    if dirty(repo):
+        wait_on_you(job, f"uncommitted changes in {repo} before the push; commit or discard them", step)
+        return
+    git(repo, "fetch", "--quiet", "origin", base)
+    if git_out(repo, "rev-list", "--count", f"origin/{base}..HEAD") == "0":
+        wait_on_you(job, f"{job['branch']} has no commits over origin/{base}", step)
+        return
+    error = push(job)
+    if error:
+        wait_on_you(job, f"the push failed: {error}", step)
+        return
+    body = write_body(job, branch_bullets(repo, base))
+    if job["pr"] is None:
+        error = open_pr(job, body)
+        if error:
+            wait_on_you(job, f"opening the PR failed: {error}", step)
+            return
+    else:
+        gh("pr", "edit", str(job["pr"]["number"]), "--repo", job["slug"], "--body-file", str(body), check=False)
+        event(job["id"], f"pushed {job['pushed_sha'][:12]} to PR #{job['pr']['number']}", notice=True)
+        resolve_bot_threads(job)
+    job["pr"]["head"] = job["pushed_sha"]
+    job["pr"]["ready_sha"] = ""
+    job["rounds"]["review"] = 0
+    advance(job, (PR_OPEN, None))
+    release_checkout(state, job)
+
+
+def start_next(state: dict, job: dict) -> None:
+    """Start the job's next step when nothing holds it; a queued job first claims its repo's checkout."""
+    if state["paused"] or job["paused"] or job["hold"] or job["spoke"] or not checkout_free(state, job):
+        return
+    if job["state"] == QUEUED:
+        claim_checkout(state, job)
+        advance(job, (DEVELOPING, spoke_run("developer")))
+        event(job["id"], f"developing in {job['repo_path']}")
+    run = job["next_run"]
+    if not run or job["state"] not in ACTIVE:
+        return
+    claim_checkout(state, job)
+    if run["role"] != PUBLISH and now() < state["limit_until"]:
+        return
+    blocker = prepare_checkout(job, fresh=not run["resume"])
+    if blocker:
+        job["hold"] = {"kind": "blocked", "on": "checkout", "detail": blocker, "since": now(), "resume_at": 0}
+        event(job["id"], f"blocked: {blocker}. Fix it, then `go {job['id']}`", notice=True)
+        return
+    if run["role"] == PUBLISH:
+        publish(state, job)
+    else:
+        start_spoke(job, run)
+
+
+def note_once(job: dict, text: str) -> None:
+    """A notice about a PR that the hub retries every poll, shown again only when its text changes."""
+    if job["pr"]["note"] != text:
+        job["pr"]["note"] = text
+        event(job["id"], text, notice=True)
+
+
+def note_head(job: dict, head: str) -> None:
+    pr = job["pr"]
+    if head == pr["head"]:
+        return
+    if head != job["pushed_sha"]:
+        event(job["id"], f"PR #{pr['number']} head moved to {head[:12]}, pushed outside the hub")
+    pr["head"] = head
+
+
+def rebase(state: dict, job: dict) -> Optional[Feedback]:
+    """Rebase onto origin/<base> and push; a conflict becomes the developer's trigger. None means nothing more this poll."""
+    if not checkout_free(state, job):
+        return None
+    repo, base, number = job["repo_path"], job["base"], job["pr"]["number"]
+    blocker = prepare_checkout(job, fresh=True) or (f"uncommitted changes in {repo}" if dirty(repo) else "")
+    if blocker:
+        note_once(job, f"cannot rebase PR #{number} yet: {blocker}")
+        return None
+    before = git_out(repo, "rev-parse", "HEAD")
+    git(repo, "fetch", "--quiet", "origin", base)
+    if git(repo, "rebase", f"origin/{base}", check=False).returncode:
+        conflicts = git_out(repo, "diff", "--name-only", "--diff-filter=U").split()
+        git(repo, "rebase", "--abort", check=False)
+        return Feedback(f"conflict with origin/{base} in {', '.join(conflicts) or 'some files'}", ("--conflict",), ())
+    error = push(job)
+    if error:
+        git(repo, "reset", "--quiet", "--hard", before)
+        note_once(job, f"rebased PR #{number} onto origin/{base}, but the push failed, so the rebase was undone: {error}")
+        return None
+    job["pr"]["head"] = job["pushed_sha"]
+    event(job["id"], f"rebased PR #{number} onto origin/{base} and pushed {job['pushed_sha'][:12]}")
+    return None
+
+
+def check_state(check: dict) -> str:
+    """`passed`, `failed` or `pending`, for a check run or a commit status."""
+    if check.get("__typename") == "StatusContext":
+        state = check.get("state", "")
+        return "passed" if state == "SUCCESS" else "failed" if state in ("FAILURE", "ERROR") else "pending"
+    if check.get("status") != "COMPLETED":
+        return "pending"
+    conclusion = check.get("conclusion", "")
+    return "passed" if conclusion in PASSED_CONCLUSIONS else "failed" if conclusion in FAILED_CONCLUSIONS else "pending"
+
+
+def failing_runs(checks: list) -> dict:
+    """Failed GitHub Actions runs by run id, with their failed check names and latest completion time."""
+    runs = {}
+    for check in checks:
+        match = ACTIONS_RUN.search(check.get("detailsUrl") or "")
+        if check_state(check) != "failed" or not match:
+            continue
+        failure = runs.setdefault(match[1], {"names": [], "completed": 0.0})
+        failure["names"].append(check.get("name", "?"))
+        failure["completed"] = max(failure["completed"], iso_epoch(check.get("completedAt")))
+    return runs
+
+
+def rerun(job: dict, run_id: str, failure: dict, key: str) -> None:
+    """Re-run a run's failed jobs once; when GitHub refuses, count the failure as repeated so the developer gets it."""
+    result = gh("run", "rerun", run_id, "--failed", "--repo", job["slug"], check=False)
+    job["pr"]["reruns"][key] = now() if result.returncode == 0 else 0
+    outcome = "re-ran its failed jobs once" if result.returncode == 0 else f"could not re-run it: {last_line(result.stderr)}"
+    event(job["id"], f"CI run {run_id} failed ({', '.join(failure['names'])}); {outcome}")
+
+
+def ci_log(job: dict, failures: dict) -> Path:
+    parts = []
+    for run_id, failure in failures.items():
+        text = gh("run", "view", run_id, "--repo", job["slug"], "--log-failed", check=False).stdout
+        parts.append(f"===== CI run {run_id}: {', '.join(failure['names'])} =====\n{text[-LOG_TAIL_CHARS:]}")
+    path = trigger_path(job, "ci.log")
+    path.write_text("\n".join(parts))
+    return path
+
+
+def failing_ci(job: dict, head: str, checks: list) -> Optional[Feedback]:
+    """Re-run each newly failed Actions run once; the runs that fail again after it become the developer's trigger."""
+    pr = job["pr"]
+    repeated = {}
+    for run_id, failure in failing_runs(checks).items():
+        key = f"{head}:{run_id}"
+        if key in pr["handled"]:
+            continue
+        if key not in pr["reruns"]:
+            rerun(job, run_id, failure, key)
+        elif failure["completed"] > pr["reruns"][key]:
+            repeated[run_id] = failure
+    if not repeated:
+        return None
+    names = ", ".join(name for failure in repeated.values() for name in failure["names"])
+    marks = tuple(("handled", f"{head}:{run_id}") for run_id in repeated)
+    return Feedback(f"CI failed again after a rerun ({names})", ("--ci-log", str(ci_log(job, repeated))), marks)
+
+
+def comment(kind: str, item: dict) -> dict:
+    user = item.get("user") or {}
+    location = f"{item.get('path')}:{item.get('line') or item.get('original_line') or '?'}" if kind == "inline" else ""
+    return {
+        "key": f"{kind}:{item['id']}", "author": user.get("login", ""), "author_type": user.get("type", ""),
+        "url": item.get("html_url", ""), "location": location, "body": item.get("body") or "",
+        "at": item.get("created_at") or item.get("submitted_at") or "",
+    }
+
+
+def is_reviewer(author: str, author_type: str, me: str) -> bool:
+    """A person other than me, or a review bot such as cubic; other bots (coverage, dependency updates) are left out."""
+    return author in REVIEW_BOTS or (author_type == "User" and author != me)
+
+
+def open_bot_threads(job: dict) -> list:
+    """The PR's unresolved review threads that a review bot started, each with its id and its comments' URLs."""
+    owner, name = job["slug"].split("/")
+    data = gh_json(
+        "api", "graphql", "-f", f"query={THREADS_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={job['pr']['number']}"
+    )
+    threads = []
+    for node in data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
+        comments = node["comments"]["nodes"]
+        starter = (comments[0].get("author") or {}).get("login", "") if comments else ""
+        if not node["isResolved"] and f"{starter}[bot]" in REVIEW_BOTS:
+            threads.append({"id": node["id"], "urls": [item["url"] for item in comments]})
+    return threads
+
+
+def resolve_bot_threads(job: dict) -> None:
+    """After a push, post the developer's reply on each review-bot thread it answered and resolve that thread."""
+    pr = pr_record(job)
+    pending = pr["bot_comments"]
+    if not pending:
+        return
+    resolved = unanswered = 0
+    for thread in open_bot_threads(job):
+        bodies = [pending[url] for url in thread["urls"] if url in pending]
+        if not bodies:
+            continue
+        body = next(filter(None, bodies), "")
+        fields = ("-f", f"query={RESOLVE_MUTATION}", "-f", f"thread={thread['id']}", "-f", f"body={body}")
+        if body and gh("api", "graphql", *fields, check=False).returncode == 0:
+            resolved += 1
+        else:
+            unanswered += 1
+    pr["bot_comments"] = {}
+    if resolved:
+        event(job["id"], f"replied to and resolved {plural(resolved, 'review-bot thread')} on PR #{pr['number']}")
+    if unanswered:
+        text = f"{plural(unanswered, 'review-bot thread')} on PR #{pr['number']} still open: the developer gave no reply, or GitHub refused it"
+        event(job["id"], f"{text}; resolve on GitHub: {pr['url']}", notice=True)
+
+
+def commits_behind(job: dict, head: str) -> int:
+    """How many commits of origin/<base> the PR head lacks."""
+    repo, base = job["repo_path"], job["base"]
+    git(repo, "fetch", "--quiet", "origin", base, job["branch"])
+    return int(git_out(repo, "rev-list", "--count", f"{head or job['pushed_sha']}..origin/{base}"))
+
+
+def new_comments(job: dict) -> list:
+    """PR conversation comments, review bodies and inline comments by reviewers that no developer run has seen.
+
+    The body of an approving review is left out: "LGTM" asks for nothing.
+    """
+    me = github_login()
+    seen = set(job["pr"]["seen"])
+    prefix, number = f"repos/{job['slug']}", job["pr"]["number"]
+    sources = (
+        ("issue", f"{prefix}/issues/{number}/comments"),
+        ("review", f"{prefix}/pulls/{number}/reviews"),
+        ("inline", f"{prefix}/pulls/{number}/comments"),
+    )
+    comments = [comment(kind, item) for kind, path in sources for item in gh_items(path) if item.get("state") != "APPROVED"]
+    return [c for c in comments if c["key"] not in seen and is_reviewer(c["author"], c["author_type"], me) and c["body"].strip()]
+
+
+def settled(comments: list) -> bool:
+    """No new comment for COMMENT_QUIET_SECONDS, so a reviewer's burst reaches the developer as one round."""
+    return now() - max(iso_epoch(c["at"]) for c in comments) >= COMMENT_QUIET_SECONDS
+
+
+def bot_text(body: str) -> str:
+    """A review bot's comment without its hidden markers, its prompt for other agents, its buttons and its footer."""
+    for noise in BOT_NOISE:
+        body = noise.sub("", body)
+    return re.sub(r"\n{3,}", "\n\n", body).strip()
+
+
+def comments_feedback(job: dict, comments: list) -> Feedback:
+    pr = job["pr"]
+    path = trigger_path(job, "comments.md")
+    lines = [f"# Review comments on PR #{pr['number']} ({pr['url']})", ""]
+    for item in comments:
+        where = f" on `{item['location']}`" if item["location"] else ""
+        bot = " (a bot: check its claim)" if item["author"] in REVIEW_BOTS else ""
+        body = bot_text(item["body"]) if bot else item["body"].strip()
+        if not body:
+            continue
+        lines += [f"## {item['author']}{bot}{where}", f"Comment: {item['url']}", "", body, ""]
+        if bot and item["location"]:
+            pr["bot_comments"][item["url"]] = ""
+    path.write_text("\n".join(lines))
+    return Feedback(f"{len(comments)} new review comment(s)", ("--comments", str(path)), tuple(("seen", c["key"]) for c in comments))
+
+
+def request_developer(job: dict, feedback: Feedback) -> None:
+    """Send one PR problem to the developer, or park the job once the PR stage used its rounds."""
+    pr = job["pr"]
+    for list_name, key in feedback.marks:
+        pr[list_name].append(key)
+    pr["ready_sha"] = ""
+    pr["updated"] = False
+    pr["waiting_on"] = []
+    step = (DEVELOPING, spoke_run("developer", *feedback.args))
+    if job["rounds"]["pr"] >= MAX_ROUNDS:
+        wait_on_you(job, f"PR #{pr['number']}: {feedback.label}, after {MAX_ROUNDS} developer rounds", step)
+        return
+    job["rounds"]["pr"] += 1
+    advance(job, step)
+    event(job["id"], f"PR #{pr['number']}: {feedback.label}; developer round {job['rounds']['pr']}/{MAX_ROUNDS}", notice=True)
+
+
+def build_gaps(checks: list) -> list:
+    """What the build still lacks, in words: failed checks, running checks, or no checks at all."""
+    names = {}
+    for check in checks:
+        names.setdefault(check_state(check), []).append(check.get("name") or check.get("context") or "?")
+    gaps = [f"{plural(len(names[key]), 'check')} {word} ({', '.join(names[key])})" for key, word in (("failed", "failed"), ("pending", "running")) if key in names]
+    return gaps if checks else ["no checks reported yet"]
+
+
+def ready_gaps(view: dict, threads: list) -> list:
+    """What keeps the PR from Ready, the branch update aside: the build and the review bots' open threads."""
+    gaps = build_gaps(view.get("statusCheckRollup") or [])
+    if threads:
+        gaps.append(f"{plural(len(threads), 'open review-bot thread')}")
+    return gaps
+
+
+def approval_gap(view: dict) -> str:
+    decision = view.get("reviewDecision")
+    if decision == "APPROVED":
+        return ""
+    return "a reviewer requested changes" if decision == "CHANGES_REQUESTED" else "no approval yet"
+
+
+def waiting_on(job: dict, view: dict, gaps: list, behind: int) -> list:
+    """Everything the PR still waits on, for `status` and the board."""
+    waits = list(gaps)
+    if view.get("mergeStateStatus") in REBASE_STATES:
+        waits.append(f"GitHub reports the branch {view['mergeStateStatus'].lower()}; the hub rebases it")
+    elif behind and not job["pr"]["updated"]:
+        waits.append(f"{plural(behind, 'commit')} behind {job['base']}; the hub rebases once the rest is settled")
+    return waits + list(filter(None, [approval_gap(view)]))
+
+
+def set_pr_stage(job: dict, target: str, head: str, reason: str = "") -> None:
+    """Move the job between pr_open, ready and done, with one notice per change."""
+    pr, previous = job["pr"], job["state"]
+    if target == PR_OPEN:
+        if previous != PR_OPEN:
+            job["state"] = PR_OPEN
+            pr["ready_sha"] = ""
+            lost = "ready to merge" if previous == DONE else "ready"
+            event(job["id"], f"PR #{pr['number']} is no longer {lost}: {reason}", notice=True)
+        return
+    if previous == target and pr["ready_sha"] == head:
+        return
+    job["state"] = target
+    pr["ready_sha"] = head
+    if target == DONE:
+        event(job["id"], f"ready to merge: PR #{pr['number']} at {head[:12]}; type `merge {job['id']}`", notice=True)
+    elif previous == DONE:
+        event(job["id"], f"PR #{pr['number']} is no longer ready to merge: {reason}", notice=True)
+    else:
+        text = "its build is green, no review-bot thread is open and its branch is updated; it waits for an approval"
+        event(job["id"], f"ready: PR #{pr['number']} at {head[:12]}: {text}", notice=True)
+
+
+def update_branch(state: dict, job: dict) -> None:
+    """The last step before Ready: rebase the branch onto its base once; a conflict goes to the developer."""
+    before = job["pushed_sha"]
+    conflict = rebase(state, job)
+    if conflict:
+        request_developer(job, conflict)
+    elif job["pushed_sha"] != before:
+        job["pr"]["updated"] = True
+
+
+def update_readiness(state: dict, job: dict, view: dict, gaps: list, behind: int) -> None:
+    """Ready: a green build, no open review-bot thread and a branch updated once. Done: Ready and approved."""
+    pr, head = job["pr"], view["headRefOid"]
+    if gaps:
+        set_pr_stage(job, PR_OPEN, head, "; ".join(gaps))
+        return
+    if not pr["updated"] and behind:
+        update_branch(state, job)
+        return
+    pr["updated"] = True
+    set_pr_stage(job, READY if approval_gap(view) else DONE, head, approval_gap(view))
+
+
+def finish(state: dict, job: dict, text: str) -> None:
+    job["state"] = MERGED
+    job["next_run"] = job["hold"] = job["waiting"] = None
+    release_checkout(state, job)
+    hours = (now() - job["created"]) / 3600
+    event(job["id"], f"finished: {text}; ${job['cost_usd']:.2f} in spokes, {hours:.1f} h since queued", notice=True)
+
+
+def poll_pr(state: dict, job: dict) -> None:
+    """Act on the PR's GitHub state, one problem per poll: a rebase, a CI failure, then review comments; else readiness."""
+    if job["state"] not in ON_GITHUB or job["paused"]:
+        return
+    pr = pr_record(job)
+    view = gh_json("pr", "view", str(pr["number"]), "--repo", job["slug"], "--json", PR_FIELDS)
+    if view["state"] != "OPEN":
+        finish(state, job, "PR merged on GitHub" if view["state"] == "MERGED" else "PR closed without a merge")
+        return
+    head = view["headRefOid"]
+    note_head(job, head)
+    gaps = ready_gaps(view, open_bot_threads(job))
+    behind = commits_behind(job, head)
+    pr["waiting_on"] = waiting_on(job, view, gaps, behind)
+    if view.get("mergeStateStatus") in REBASE_STATES:
+        conflict = rebase(state, job)
+        if conflict:
+            request_developer(job, conflict)
+        return
+    ci = failing_ci(job, head, view.get("statusCheckRollup") or [])
+    if ci:
+        request_developer(job, ci)
+        return
+    comments = new_comments(job)
+    if not comments:
+        update_readiness(state, job, view, gaps, behind)
+    elif settled(comments):
+        request_developer(job, comments_feedback(job, comments))
+    else:
+        pr["waiting_on"].insert(0, f"{plural(len(comments), 'new comment')}; the developer gets them after {COMMENT_QUIET_SECONDS // 60} quiet min")
+
+
+PHASES = (settle_spoke, clear_block, poll_pr, start_next)
+
+
+def count_errors(job: dict, error: str) -> None:
+    if not error:
+        job["errors"] = 0
+        return
+    job["errors"] += 1
+    if job["errors"] == MAX_ERRORS:
+        event(job["id"], f"hub error {MAX_ERRORS} ticks in a row, still trying: {error}", notice=True)
+
+
+def tick(state: dict) -> None:
+    """One pass of the loop: the heartbeat, then each phase over each open job; a job's error stays with that job."""
+    HEARTBEAT_PATH.write_text(f"{now():.0f}\n")
+    github_due = not state["paused"] and now() - state["last_github_poll"] >= GITHUB_POLL_SECONDS
+    errors = {}
+    for phase in PHASES:
+        if phase is poll_pr and not github_due:
+            continue
+        for job in ordered_jobs(state):
+            try:
+                phase(state, job)
+            except Exception as error:
+                errors[job["id"]] = f"{phase.__name__}: {describe(error)}"
+                log(f"{job['id']}: {errors[job['id']]}")
+    if github_due:
+        state["last_github_poll"] = now()
+    for job in ordered_jobs(state):
+        count_errors(job, errors.get(job["id"], ""))
+
+
+def interrupt(job: dict, reason: str) -> None:
+    role = job["spoke"]["role"]
+    stop_spoke(job)
+    job["spoke"] = None
+    resume = resume_run(job, "The hub stopped during your previous run. Continue from where you stopped, then return the result.")
+    wait_on_you(job, f"the hub stopped ({reason}) during the {role} run", (job["state"], resume))
+
+
+def shut_down(reason: str) -> None:
+    """Stop every running spoke, park its job for `go`, and drop the heartbeat so the watcher reports nothing stale."""
+    with locked_state() as state:
+        running = [job for job in state["jobs"].values() if job["spoke"]]
+        for job in running:
+            interrupt(job, reason)
+    HEARTBEAT_PATH.unlink(missing_ok=True)
+    event("hub", f"{reason}; interrupted spokes: {', '.join(job['id'] for job in running) or 'none'}", notice=True)
+
+
+def running_pid(path: Path, marker: str) -> Optional[int]:
+    """The pid in a pid file when it is another live process whose command names `marker`, so a reused pid never counts."""
+    with contextlib.suppress(OSError, ValueError):
+        pid = int(path.read_text())
+        if pid != os.getpid():
+            command = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+            if marker in command:
+                return pid
+    return None
+
+
+@contextlib.contextmanager
+def pid_file():
+    PID_PATH.write_text(str(os.getpid()))
+    try:
+        yield
+    finally:
+        PID_PATH.unlink(missing_ok=True)
+
+
+def request_stop(signum: int, _frame) -> None:
+    STOP["signal"] = signal.Signals(signum).name
+
+
+def sleep_until_next_tick() -> None:
+    deadline = time.monotonic() + TICK_SECONDS
+    while not STOP["signal"] and time.monotonic() < deadline:
+        time.sleep(1)
+
+
+def run_hub() -> None:
+    """Loop until a stop signal; the signal only sets a flag, so a tick always finishes and saves before the hub stops."""
+    holder = running_pid(PID_PATH, "hub.py")
+    if holder:
+        print(f"already running as pid {holder}")
+        return
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(signum, request_stop)
+    HUB_HOME.mkdir(parents=True, exist_ok=True)
+    with pid_file():
+        event("hub", f"started as pid {os.getpid()}", notice=True)
+        try:
+            while not STOP["signal"]:
+                with locked_state() as state:
+                    tick(state)
+                sleep_until_next_tick()
+        except Exception as error:
+            shut_down(f"crashed: {describe(error)}")
+            raise
+        shut_down(f"stopped by {STOP['signal']}")
+
+
+def repo_root(repo: str) -> str:
+    try:
+        return git(str(Path(repo).expanduser()), "rev-parse", "--show-toplevel").stdout.strip()
+    except (subprocess.CalledProcessError, OSError) as error:
+        raise HubError(f"{repo} is not a git repo: {describe(error)}")
+
+
+def github_slug(repo: str) -> str:
+    url = git(repo, "config", "--get", "remote.origin.url", check=False).stdout.strip()
+    match = GITHUB_REMOTE.search(url)
+    if not match:
+        raise HubError(f"origin of {repo} is not a GitHub repo: {url or 'no origin'}")
+    return match["slug"]
+
+
+def default_branch(repo: str) -> str:
+    ref = git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False).stdout.strip()
+    if not ref:
+        raise HubError(f"cannot tell origin's default branch in {repo}; pass --base")
+    return ref.removeprefix("origin/")
+
+
+def words(text: str) -> list:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def short_name(subject: str) -> str:
+    """A job id for a job with no ticket: the subject's first three words that are not filler."""
+    meaningful = [word for word in words(subject) if word not in STOPWORDS]
+    return "-".join(meaningful[:3] or words(subject)[:3]) or "job"
+
+
+def slugify(text: str, limit: int = 50) -> str:
+    slug = ""
+    for word in words(text):
+        candidate = f"{slug}-{word}" if slug else word
+        if len(candidate) > limit:
+            break
+        slug = candidate
+    return slug or "change"
+
+
+def branch_name(match: re.Match) -> str:
+    prefix = f"{match['type']}/{match['ticket']}-" if match["ticket"] else f"{match['type']}/"
+    return prefix + slugify(match["subject"])
+
+
+def unique(name: str, taken) -> str:
+    candidate, number = name, 1
+    while candidate in taken:
+        number += 1
+        candidate = f"{name}-{number}"
+    return candidate
+
+
+def branch_taken(repo: str, branch: str, state: dict) -> bool:
+    if any(job["branch"] == branch for job in state["jobs"].values()):
+        return True
+    refs = (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
+    return any(git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0 for ref in refs)
+
+
+def unique_branch(repo: str, name: str, state: dict) -> str:
+    candidate, number = name, 1
+    while branch_taken(repo, candidate, state):
+        number += 1
+        candidate = f"{name}-{number}"
+    return candidate
+
+
+def plan_header(job_id: str, match: re.Match, title: str, repo: str, base: str) -> str:
+    """The YAML header DESIGN.md defines; the title is JSON-quoted, which is valid YAML."""
+    lines = [
+        "---", f"id: {job_id}", f"ticket: {match['ticket'] or 'null'}", f"title: {json.dumps(title, ensure_ascii=False)}",
+        f"repo: {Path(repo).name}", f"base: {base}", "status: approved", "---", "", "",
+    ]
+    return "\n".join(lines)
+
+
+def new_job(job_id: str, match: re.Match, title: str, plan: Path, repo: str, slug: str, base: str, branch: str) -> dict:
+    return {
+        "id": job_id, "ticket": match["ticket"], "title": title, "plan": str(plan), "repo": Path(repo).name,
+        "repo_path": repo, "slug": slug, "base": base, "branch": branch, "state": QUEUED, "created": now(),
+        "paused": False, "rounds": {"review": 0, "pr": 0}, "seq": 0, "cost_usd": 0.0, "next_run": None,
+        "spoke": None, "session": None, "hold": None, "waiting": None, "pr": None, "pushed_sha": "",
+        "network_retried": False, "errors": 0,
+    }
+
+
+def enqueue(plan_arg: str, repo_arg: str, title: str, base_arg: Optional[str] = None) -> dict:
+    """Write the plan header, add the job to the queue, and return the job."""
+    plan = Path(plan_arg).expanduser().resolve()
+    if not plan.is_file():
+        raise HubError(f"no plan at {plan}")
+    body = HEADER.sub("", plan.read_text(), count=1)
+    if not re.search(r"^## Tests\b", body, re.M):
+        raise HubError(f"{plan} has no `## Tests` section; the developer implements it as written")
+    match = TITLE.match(title)
+    if not match:
+        raise HubError(f"title {title!r} is not `<type>/<TICKET>: <subject>` or `<type>: <subject>`")
+    repo = repo_root(repo_arg)
+    slug = github_slug(repo)
+    base = base_arg or default_branch(repo)
+    with locked_state() as state:
+        for job in state["jobs"].values():
+            if job["plan"] == str(plan) and job["state"] != MERGED:
+                raise HubError(f"{plan} is already job {job['id']} ({job['state']})")
+        job_id = unique(match["ticket"] or short_name(match["subject"]), state["jobs"])
+        branch = unique_branch(repo, branch_name(match), state)
+        plan.write_text(plan_header(job_id, match, title, repo, base) + body)
+        job = new_job(job_id, match, title, plan, repo, slug, base, branch)
+        state["jobs"][job_id] = job
+        event(job_id, f"queued: {title}; branch {branch} in {repo}, from origin/{base}", notice=True)
+    return job
+
+
+def answers_by_number(answer: str, count: int) -> dict:
+    """The answer to each question number: the whole answer for one question, `1: yes; 2: no` for several."""
+    if count == 1:
+        return {1: answer.strip()}
+    return {int(number): text for number, text in ANSWER_PART.findall(answer)}
+
+
+def chosen(ask: dict, answer: str) -> str:
+    """The answer with the effect of the option it names, so the decision reads without the question's menu."""
+    for option in ask.get("options") or []:
+        if option.get("label", "").strip().lower() == answer.strip().lower():
+            return f"{option['label']}: {option.get('effect', '')}"
+    return answer
+
+
+def decisions(hold: dict, answer: str) -> list:
+    """One `question → answer` line per question.
+
+    A plain-text question carries its options in its text, so it is kept whole; when the answer isn't
+    numbered per question, the plain-text questions share one line with the answer as typed.
+    """
+    asks = structured_asks(hold)
+    answers = answers_by_number(answer, len(hold["questions"]))
+    if not asks and len(answers) == len(hold["questions"]):
+        return [f"{one_line(question, PLAIN_QUESTION_CHARS)} → {answers[number]}" for number, question in enumerate(hold["questions"], 1)]
+    if not asks:
+        return [f"{one_line(' '.join(hold['questions']), PLAIN_QUESTION_CHARS)} → {answer}"]
+    return [f"{one_line(ask.get('question', ''))} → {one_line(chosen(ask, answers.get(number, answer)))}" for number, ask in enumerate(asks, 1)]
+
+
+def record_decision(plan: Path, decided: list) -> None:
+    """Append the decided lines under the plan's `## Decisions`, adding the section when it is missing."""
+    text = plan.read_text()
+    entry = "\n".join(f"- {date.today():%Y-%m-%d}: {line}" for line in decided)
+    heading = re.search(r"^## Decisions[^\n]*\n", text, re.M)
+    if not heading:
+        plan.write_text(text.rstrip("\n") + f"\n\n## Decisions\n\n{entry}\n")
+        return
+    following = re.compile(r"^## ", re.M).search(text, heading.end())
+    end = following.start() if following else len(text)
+    section = text[heading.end():end].rstrip("\n")
+    tail = text[end:]
+    updated = text[: heading.end()] + (section + "\n" if section else "\n") + entry + "\n"
+    plan.write_text(updated + ("\n" + tail if tail else ""))
+
+
+def decide(job: dict, answer: str) -> None:
+    hold = job["hold"]
+    if not hold or hold["kind"] != "decision":
+        raise HubError(f"{job['id']} has no open question")
+    decided = decisions(hold, answer)
+    record_decision(Path(job["plan"]), decided)
+    questions = "\n".join(hold["questions"])
+    recorded = "\n".join(f"- {line}" for line in decided)
+    job["hold"] = None
+    job["next_run"] = resume_run(
+        job,
+        f"The user answered.\n\nYour questions:\n{questions}\n\nAnswer: {answer}\n\n"
+        f"Recorded under `## Decisions` in the plan:\n{recorded}\n\nContinue from where you stopped, then return the result.",
+    )
+    event(job["id"], f"decided: {answer}")
+
+
+def go(state: dict, job_id: Optional[str]) -> None:
+    """Lift a pause or a block, or take the step a waiting job parked on."""
+    if job_id is None:
+        if not state["paused"]:
+            raise HubError("the hub is not paused; `go` needs a job id")
+        state["paused"] = False
+        event("hub", "resumed", notice=True)
+        return
+    job = find_job(state, job_id)
+    hold = job["hold"]
+    if job["paused"]:
+        job["paused"] = False
+        event(job["id"], "resumed", notice=True)
+    elif hold and hold["kind"] == "decision":
+        raise HubError(f"{job['id']} waits on a question; answer it with `decide {job['id']} <answer>`")
+    elif hold:
+        job["hold"] = None
+        if hold["on"] != "checkout":
+            job["next_run"] = resume_run(job, f"The block is cleared ({hold['detail']}). Continue from where you stopped, then return the result.")
+        event(job["id"], f"go: you cleared the block ({hold['detail']})")
+    elif job["state"] == WAITING:
+        waiting = job["waiting"]
+        job["waiting"] = None
+        advance(job, (waiting["next_state"], waiting["next_run"]))
+        event(job["id"], f"go: {go_effect(waiting['next_run'])}")
+    else:
+        raise HubError(f"{job['id']} is {job['state']}; there is nothing for `go` to continue")
+
+
+def pause(state: dict, job_id: Optional[str]) -> None:
+    if job_id is None:
+        state["paused"] = True
+        event("hub", "paused: no spoke starts and no PR action until `go`; running spokes finish", notice=True)
+        return
+    job = find_job(state, job_id)
+    job["paused"] = True
+    event(job["id"], f"paused: a running spoke finishes, nothing else starts until `go {job['id']}`", notice=True)
+
+
+def requeue(state: dict, job: dict) -> None:
+    if job["state"] == MERGED:
+        raise HubError(f"{job['id']} is finished: its PR was merged or closed")
+    if job["spoke"]:
+        raise HubError(f"the {job['spoke']['role']} of {job['id']} is still running; `pause {job['id']}` and requeue once it ends")
+    release_checkout(state, job)
+    job.update(state=QUEUED, next_run=None, hold=None, waiting=None, paused=False, rounds={"review": 0, "pr": 0}, network_retried=False)
+    event(job["id"], "requeued: it starts again with a fresh developer run", notice=True)
+
+
+def delete_branch(state: dict, job: dict) -> None:
+    repo, branch = job["repo_path"], job["branch"]
+    git(repo, "push", "--quiet", "origin", "--delete", branch, check=False)
+    on_branch = git_out(repo, "branch", "--show-current") == branch
+    if on_branch and checkout_free(state, job) and not dirty(repo):
+        git(repo, "switch", "--quiet", job["base"], check=False)
+    deleted = git(repo, "branch", "--quiet", "-D", branch, check=False)
+    if deleted.returncode:
+        event(job["id"], f"kept the local branch {branch}: {last_line(deleted.stderr)}")
+
+
+def merge(state: dict, job: dict) -> None:
+    """Squash-merge the PR at the head that was ready and approved; never --admin or --auto."""
+    if job["state"] != DONE:
+        raise HubError(f"{job['id']} is {job['state']}, not {DONE}; `merge` needs a ready and approved PR")
+    pr = job["pr"]
+    body = write_body(job, pr_bullets(job))
+    merged = gh(
+        "pr", "merge", str(pr["number"]), "--repo", job["slug"], "--squash", "--subject", job["title"],
+        "--body-file", str(body), "--match-head-commit", pr["ready_sha"], check=False,
+    )
+    if merged.returncode:
+        raise HubError(f"the merge of PR #{pr['number']} failed: {last_line(merged.stderr or merged.stdout)}")
+    delete_branch(state, job)
+    finish(state, job, f"merged PR #{pr['number']} as {job['title']}")
+
+
+def heartbeat_age() -> Optional[float]:
+    with contextlib.suppress(OSError, ValueError):
+        return now() - float(HEARTBEAT_PATH.read_text())
+    return None
+
+
+def hub_line() -> str:
+    pid = running_pid(PID_PATH, "hub.py")
+    age = heartbeat_age()
+    beat = "no heartbeat" if age is None else f"heartbeat {int(age)} s ago"
+    return f"hub: running as pid {pid}, {beat}" if pid else f"hub: not running ({beat})"
+
+
+def review_watch_line() -> str:
+    pid = running_pid(REVIEW_WATCH_PID, "poll.py")
+    return f"review-watch: running as pid {pid}" if pid else "review-watch: not running"
+
+
+def question_lines(hold: dict) -> list:
+    """The open questions for `status`: each structured one with its evidence and options, which /hub turns into a menu."""
+    asks = structured_asks(hold)
+    if not asks:
+        return [f"question: {question}" for question in hold["questions"]]
+    lines = []
+    for number, ask in enumerate(asks, 1):
+        lines.append(f"question {number}: {ask.get('question', '')}")
+        if ask.get("evidence"):
+            lines.append(f"  evidence: {ask['evidence']}")
+        for option in ask.get("options") or []:
+            mark = " (recommended)" if option.get("label") == ask.get("recommended") else ""
+            lines.append(f"  option{mark}: {option.get('label', '')} — {option.get('effect', '')}")
+    return lines
+
+
+def job_details(job: dict) -> list:
+    hold, waiting = job["hold"], job["waiting"]
+    details = []
+    if hold and hold["kind"] == "decision":
+        details += question_lines(hold)
+        details.append(f"answer with `decide {job['id']} <answer>`")
+    elif hold:
+        details.append(f"blocked ({hold['on']}): {hold['detail']}")
+    if waiting:
+        details.append(f"waiting: {waiting['reason']}; `go {job['id']}` {go_effect(waiting['next_run'])}")
+    if job["pr"]:
+        details.append(job["pr"]["url"])
+        if job["state"] in ON_GITHUB and job["pr"].get("waiting_on"):
+            details.append(f"waiting on: {'; '.join(job['pr']['waiting_on'])}")
+    return details
+
+
+def job_lines(job: dict) -> list:
+    parts = [job["id"], job["state"]]
+    if job["spoke"]:
+        parts.append(f"{job['spoke']['role']} running {minutes(now() - job['spoke']['started'])}")
+    elif job["next_run"]:
+        parts.append(f"next: {job['next_run']['role']}")
+    if job["paused"]:
+        parts.append("paused")
+    parts.append(f"rounds: review {job['rounds']['review']}/{MAX_ROUNDS}, PR {job['rounds']['pr']}/{MAX_ROUNDS}")
+    parts.append(f"${job['cost_usd']:.2f}")
+    return ["  ".join(parts) + f"  {job['title']}"] + [f"    {detail}" for detail in job_details(job)]
+
+
+def status_text(state: dict) -> str:
+    lines = [hub_line(), review_watch_line()]
+    if state["paused"]:
+        lines.append("hub paused: no spoke starts and no PR action until `go`")
+    if now() < state["limit_until"]:
+        lines.append(f"usage limit: no spoke starts before {clock(state['limit_until'])}")
+    jobs = ordered_jobs(state)
+    lines += [line for job in jobs for line in job_lines(job)]
+    merged = sum(1 for job in state["jobs"].values() if job["state"] == MERGED)
+    lines.append(f"{len(jobs)} open, {merged} merged or closed")
+    return "\n".join(lines)
+
+
+def lines_from_end(path: Path):
+    """The transcript's lines, last first, read backwards in chunks so a long session stays cheap."""
+    with path.open("rb") as transcript:
+        position = transcript.seek(0, os.SEEK_END)
+        rest = b""
+        while position > 0:
+            step = min(TRANSCRIPT_CHUNK_BYTES, position)
+            position -= step
+            transcript.seek(position)
+            lines = (transcript.read(step) + rest).split(b"\n")
+            rest = lines.pop(0)
+            for line in reversed(lines):
+                yield line.decode(errors="replace")
+        yield rest.decode(errors="replace")
+
+
+def record_text(record: dict) -> str:
+    """The text an assistant record says to the reader; empty for tool calls and other records."""
+    content = (record.get("message") or {}).get("content")
+    if record.get("type") != "assistant" or not isinstance(content, list):
+        return ""
+    return " ".join(item.get("text", "") for item in content if isinstance(item, dict) and item.get("type") == "text").strip()
+
+
+def assistant_text(line: str) -> str:
+    return record_text(session_output(line))
+
+
+def latest_progress(session_id: str, limit: int = PROGRESS_CHARS) -> str:
+    """The running spoke's last message to the reader, from its live transcript."""
+    for transcript in CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl"):
+        for line in lines_from_end(transcript):
+            text = assistant_text(line)
+            if text:
+                return one_line(text, limit)
+    return ""
+
+
+def job_badge(job: dict) -> str:
+    """One job in a few words, without costs."""
+    hold, spoke, pr = job["hold"], job["spoke"], job["pr"]
+    if spoke:
+        progress = latest_progress(spoke["session_id"])
+        text = f"{spoke['role']} {minutes(now() - spoke['started'])}" + (f": {progress}" if progress else "")
+    elif hold and hold["kind"] == "decision":
+        text = f"asks you: decide {job['id']}"
+    elif hold:
+        text = f"blocked on {hold['on']}"
+    elif job["waiting"]:
+        text = f"waiting on you: go {job['id']}"
+    elif job["state"] == DONE:
+        text = f"ready to merge: merge {job['id']}"
+    elif job["state"] == READY:
+        text = f"ready, PR #{pr['number']} needs an approval"
+    elif pr:
+        text = f"PR #{pr['number']} open"
+    elif job["next_run"]:
+        text = f"next: {job['next_run']['role']}"
+    else:
+        text = job["state"]
+    return f"{job['id']} {text}" + (" (paused)" if job["paused"] else "")
+
+
+def hub_badge(state: dict, running: bool) -> str:
+    age = heartbeat_age()
+    if not running:
+        return "hub stopped"
+    if age is not None and age > STALE_SECONDS:
+        return f"hub silent {minutes(age)}"
+    if state["paused"]:
+        return "hub paused"
+    if now() < state["limit_until"]:
+        return f"hub: usage limit until {clock(state['limit_until'])}"
+    return "hub"
+
+
+def statusline_text(state: dict) -> str:
+    """Claude Code's status line: the hub and its first open job, then one row per other job; empty when the hub is stopped with nothing open."""
+    jobs = ordered_jobs(state)
+    running = bool(running_pid(PID_PATH, "hub.py"))
+    if not jobs and not running:
+        return ""
+    badges = [job_badge(job) for job in jobs] or ["idle"]
+    return "\n".join([f"{hub_badge(state, running)} · {badges[0]}"] + badges[1:])
+
+
+def is_notice(line: str) -> bool:
+    parts = line.split(" ", 3)
+    return len(parts) == 4 and parts[2] == NOTICE
+
+
+def print_notices(offset: int) -> int:
+    """Print the notices written to events.log after `offset` and return the offset after the last whole line."""
+    if not EVENTS_PATH.exists():
+        return 0
+    if EVENTS_PATH.stat().st_size < offset:
+        offset = 0
+    with EVENTS_PATH.open("rb") as events:
+        events.seek(offset)
+        chunk = events.read()
+    complete = chunk[: chunk.rfind(b"\n") + 1]
+    for line in complete.decode(errors="replace").splitlines():
+        if is_notice(line):
+            print(line, flush=True)
+    offset += len(complete)
+    WATCH_OFFSET_PATH.write_text(str(offset))
+    return offset
+
+
+def start_offset() -> int:
+    """Where the last watcher stopped, so a re-armed watcher misses nothing; with none, the end of events.log."""
+    size = EVENTS_PATH.stat().st_size if EVENTS_PATH.exists() else 0
+    with contextlib.suppress(OSError, ValueError):
+        saved = int(WATCH_OFFSET_PATH.read_text())
+        if saved <= size:
+            return saved
+    return size
+
+
+def watch() -> None:
+    """Print each new notice and, once per silence, a stale-heartbeat warning; it runs until killed, and a Monitor re-arms it."""
+    offset = start_offset()
+    stale = False
+    while True:
+        offset = print_notices(offset)
+        age = heartbeat_age()
+        if age is not None and age > STALE_SECONDS:
+            if not stale:
+                print(f"hub silent for {int(age // 60)} min: last heartbeat {clock(now() - age)}", flush=True)
+            stale = True
+        else:
+            stale = False
+        time.sleep(WATCH_SECONDS)
+
+
+def hub_note() -> str:
+    return "" if running_pid(PID_PATH, "hub.py") else "The hub is not running; it acts on this once started with /hub."
+
+
+STATE_COMMANDS = {
+    "decide": lambda state, options: decide(find_job(state, options.job), " ".join(options.answer)),
+    "go": lambda state, options: go(state, options.job),
+    "pause": lambda state, options: pause(state, options.job),
+    "requeue": lambda state, options: requeue(state, find_job(state, options.job)),
+    "merge": lambda state, options: merge(state, find_job(state, options.job)),
+}
+
+
+def print_enqueued(job: dict) -> None:
+    body = HEADER.sub("", Path(job["plan"]).read_text(), count=1)
+    missing = [section for section in ("## Decisions", "## Out of scope") if not re.search(rf"^{section}\b", body, re.M)]
+    print(f"queued {job['id']}: {job['title']}")
+    print(f"branch {job['branch']} in {job['repo_path']}, from origin/{job['base']}")
+    print(f"plan header written to {job['plan']}")
+    if missing:
+        print(f"the plan has no {' or '.join(missing)} section; the developer and reviewer treat nothing as settled or out of scope")
+    print(hub_note() or "The hub starts it when the checkout is free.")
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="hub.py", description="The agent hub; DESIGN.md is the spec.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("run", help="loop until stopped: settle and start spokes, poll PRs, write the heartbeat")
+    enqueue_parser = commands.add_parser("enqueue", help="write the plan header and queue the job (/handoff runs this)")
+    enqueue_parser.add_argument("--plan", required=True)
+    enqueue_parser.add_argument("--repo", required=True)
+    enqueue_parser.add_argument("--title", required=True, help="`<type>/<TICKET>: <subject>` or `<type>: <subject>`")
+    enqueue_parser.add_argument("--base", help="default: origin's default branch")
+    commands.add_parser("status", help="the hub, review-watch and every open job")
+    decide_parser = commands.add_parser("decide", help="answer a job's question and resume its spoke")
+    decide_parser.add_argument("job")
+    decide_parser.add_argument("answer", nargs="+")
+    for name, text in (("go", "lift a pause or block, or take a waiting job's parked step"), ("pause", "pause one job, or the whole hub")):
+        commands.add_parser(name, help=text).add_argument("job", nargs="?")
+    for name, text in (("requeue", "start a job over with a fresh developer run"), ("merge", "squash-merge a ready job's PR")):
+        commands.add_parser(name, help=text).add_argument("job")
+    commands.add_parser("watch", help="print new notices and stale-heartbeat warnings, for a Monitor")
+    commands.add_parser("statusline", help="one line for Claude Code's status line: the hub and each open job, no costs")
+    return parser.parse_args()
+
+
+def main() -> None:
+    options = parse_arguments()
+    try:
+        if options.command == "run":
+            run_hub()
+        elif options.command == "watch":
+            watch()
+        elif options.command == "statusline":
+            print(statusline_text(load_state()))
+        elif options.command == "status":
+            print(status_text(load_state()))
+        elif options.command == "enqueue":
+            print_enqueued(enqueue(options.plan, options.repo, options.title, options.base))
+        else:
+            with locked_state() as state:
+                STATE_COMMANDS[options.command](state, options)
+            if options.command in ("decide", "go", "requeue") and hub_note():
+                print(hub_note())
+    except HubError as error:
+        print(error)
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

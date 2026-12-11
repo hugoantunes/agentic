@@ -66,6 +66,18 @@ My global setup, in [`settings/`](settings). Optional; the plugin doesn't load i
 - `settings.json`: auto permission mode, a read-only allowlist, auto-mode rules, effort and UI
   preferences. Merge into `~/.claude/settings.json`.
 
+## Agent hub
+
+My orchestrator for headless Claude Code agents, in [`hub/`](hub). Optional; the plugin doesn't
+load it.
+
+- `hub.py`: a Python script with no model. It runs a developer, a documenter and a reviewer per
+  job with `claude -p`, opens the PR, and watches CI and review comments until the PR is ready.
+- `board.py`: a live status page on `http://127.0.0.1:8765`.
+- `DESIGN.md`: the design and the decisions as built.
+
+Copy `hub/` to `~/.claude/hub`. Run the tests with `python3 -I ~/.claude/hub/test_hub.py`.
+
 ## License
 
 [MIT](LICENSE)

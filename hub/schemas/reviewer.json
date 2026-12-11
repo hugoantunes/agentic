@@ -1,0 +1,67 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {"type": "string", "enum": ["done", "needs_fix", "needs_decision", "blocked", "failed"]},
+    "summary": {"type": "string"},
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "question": {"type": "string"},
+          "evidence": {"type": "string"},
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {"label": {"type": "string"}, "effect": {"type": "string"}},
+              "required": ["label", "effect"]
+            }
+          },
+          "recommended": {"type": "string"}
+        },
+        "required": ["question", "evidence", "options", "recommended"]
+      }
+    },
+    "fix_requests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "claim": {"type": "string"},
+          "location": {"type": "string"},
+          "evidence": {"type": "string"},
+          "fix": {"type": "string"}
+        },
+        "required": ["claim", "location", "evidence", "fix"]
+      }
+    },
+    "blocked_on": {"type": "string"},
+    "planned_tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "item": {"type": "string"},
+          "test": {"type": "string"},
+          "verdict": {"type": "string", "enum": ["as planned", "missing", "weaker", "not run", "passes on base"]},
+          "status": {"type": "string", "enum": ["ok", "applied", "not applied"]}
+        },
+        "required": ["item", "test", "verdict", "status"]
+      }
+    },
+    "commits": {"type": "array", "items": {"type": "string"}},
+    "gates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "result": {"type": "string"}},
+        "required": ["name", "result"]
+      }
+    },
+    "tests": {"type": "string"},
+    "full_suite_on_final_tree": {"type": "string", "enum": ["ran", "not run"]},
+    "report": {"type": "string"}
+  },
+  "required": ["status", "summary", "questions", "fix_requests", "blocked_on", "planned_tests", "commits", "gates", "tests", "full_suite_on_final_tree", "report"]
+}
