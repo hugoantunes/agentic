@@ -294,7 +294,7 @@ STAGE_OF_STATE = {
     hub.PR_OPEN: "pr", hub.READY: "ready", hub.DONE: "done",
 }
 ROUND_STEPS = (("developer", "Develop"), ("documenter", "Document"), ("reviewer", "Review"))
-ROUND_EVENT = re.compile(r"^PR #\d+: (.*?)(?:; developer round \d+/\d+|, after \d+ developer rounds)")
+ROUND_EVENT = re.compile(r"^PR #\d+: (.*?)(?:; developer round \d+(?:/\d+)?|, after \d+ developer rounds)")
 ICONS = {"done": "✓", "active": "▶", "todo": "", "good": "✓", "warning": "!", "critical": "✕", "idle": "○"}
 NEEDS_TITLES = {"warning": "Needs you", "critical": "Blocked", "good": "Ready to merge"}
 
@@ -695,9 +695,9 @@ def job_round(job: dict) -> Optional[tuple]:
     if stage not in dict(ROUND_STEPS):
         return None
     if job["pr"]:
-        return "pr", f"PR round {job['rounds']['pr']}/{hub.MAX_ROUNDS}"
+        return "pr", f"PR round {job['rounds']['pr']}"
     if job["rounds"]["review"] and stage != "reviewer":
-        return "reviewer", f"Review round {job['rounds']['review']}/{hub.MAX_ROUNDS}"
+        return "reviewer", f"Review round {job['rounds']['review']}"
     return None
 
 
@@ -753,7 +753,7 @@ def job_meta(job: dict) -> str:
     if job["pr"]:
         parts.append(f'<a href="{escape(job["pr"]["url"])}">PR #{job["pr"]["number"]}</a>')
     parts.append(f"queued {ago(job['created'])}")
-    parts += [f"{name} round {job['rounds'][key]}/{hub.MAX_ROUNDS}" for key, name in (("review", "review"), ("pr", "PR")) if job["rounds"][key]]
+    parts += [f"{name} round {job['rounds'][key]}" for key, name in (("review", "review"), ("pr", "PR")) if job["rounds"][key]]
     if job["paused"]:
         parts.append(f"paused: {command('go ' + job['id'])} resumes")
     return f'<p class="meta">{" · ".join(parts)}</p>'

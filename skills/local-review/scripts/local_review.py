@@ -277,8 +277,16 @@ def count_commits(repo: Path, revision_range: str) -> int:
     return int(output) if output.isdigit() else 0
 
 
-def resolve_scope(repo: Path, branch_mode: bool) -> dict[str, str | int]:
+def since_base(repo: Path, since: str) -> str:
+    """The commit `since` names when HEAD descends from it, else ""; a rebase can leave it behind."""
+    commit = try_git(repo, "rev-parse", "--verify", "--quiet", f"{since}^{{commit}}") if since else ""
+    return commit if commit and try_git(repo, "merge-base", commit, "HEAD") == commit else ""
+
+
+def resolve_scope(repo: Path, branch_mode: bool, since: str = "") -> dict[str, str | int]:
     """Pick the base the review diffs against, and describe why."""
+    since_commit = since_base(repo, since)
+    branch_mode = branch_mode or bool(since and not since_commit)
     dirty = bool(run_git(repo, "status", "--porcelain", "--untracked-files=all").strip())
     head = try_git(repo, "rev-parse", "--verify", "--quiet", "HEAD")
     upstream = try_git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
@@ -292,8 +300,11 @@ def resolve_scope(repo: Path, branch_mode: bool) -> dict[str, str | int]:
         "default": default,
         "dirty": int(dirty),
     }
-    if branch_mode and merge_base:
-        scope.update(base=merge_base, mode=f"the branch since it left {default}, plus uncommitted changes")
+    if since_commit:
+        scope.update(base=since_commit, mode=f"the commits since {since_commit[:12]}, plus uncommitted changes")
+    elif branch_mode and merge_base:
+        fallback = f" (HEAD does not descend from {since})" if since else ""
+        scope.update(base=merge_base, mode=f"the branch since it left {default}, plus uncommitted changes{fallback}")
     elif dirty:
         base = head or run_git(repo, "hash-object", "-t", "tree", "--stdin", stdin="").strip()
         scope.update(base=base, mode="uncommitted changes (staged, unstaged, untracked)")
@@ -996,10 +1007,11 @@ def print_inventory(root: Path, paths: list[str], hooks: list[str]) -> None:
     print_section("Tool configs at the root", [", ".join(configs)] if configs else [])
 
 
-def prepare(repo: Path, branch_mode: bool) -> int:
+def prepare(repo: Path, branch_mode: bool, since: str = "") -> int:
     """Snapshot the tree, resolve the scope and print the project inventory."""
     snapshot, untracked, skipped = take_snapshot(repo)
-    scope = resolve_scope(repo, branch_mode)
+    scope = resolve_scope(repo, branch_mode, since)
+    branch_mode = branch_mode or bool(since)
     print(f"repo: {repo}")
     upstream = f"{scope['upstream']} ({scope['unpushed']} unpushed)" if scope["upstream"] else "none"
     print(f"branch: {scope['branch']}   upstream: {upstream}   default: {scope['default'] or 'unknown'}")
@@ -1073,6 +1085,7 @@ def main() -> int:
     parser.add_argument("command", choices=("prepare", "snapshot", "pr"))
     parser.add_argument("url", nargs="?", help="the pull request URL, for `pr`")
     parser.add_argument("--branch", action="store_true", help="review the whole branch against the default branch")
+    parser.add_argument("--since", default="", help="review only the commits since this revision, plus uncommitted changes")
     parser.add_argument("--repo", default=".", help="any directory inside the work tree; for `pr`, where to look for a clone")
     args = parser.parse_args()
     if (args.command == "pr") != bool(args.url):
@@ -1087,7 +1100,7 @@ def main() -> int:
             if skipped:
                 print(f"skipped untracked files over {MAX_UNTRACKED_BYTES // 1024 // 1024} MB: {', '.join(skipped)}")
             return 0
-        return prepare(repo, args.branch)
+        return prepare(repo, args.branch, args.since)
     except GitError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

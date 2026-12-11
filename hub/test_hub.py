@@ -528,26 +528,23 @@ class ReviewRoundsTest(HubTest):
         self.control(self.hub.go, "ABC-400")
         self.tick_until(lambda job: job["state"] == "pr_open")
 
-    def test_findings_go_back_to_the_developer_twice_then_wait(self):
+    def test_findings_go_back_to_the_developer_each_round_until_the_review_passes(self):
         fix = {"claim": "empty list crashes", "location": "app.py:1", "evidence": "pytest -k empty failed", "fix": "guard it"}
         self.script(
-            developer=[{"write": {f"f{n}.py": "1\n"}, "commit": f"{TITLE}\n\n- change {n}", "result": {"status": "done"}} for n in range(3)],
-            documenter=[{"result": {"status": "done"}} for _ in range(3)],
-            reviewer=[{"result": {"status": "needs_fix", "fix_requests": [fix]}} for _ in range(3)],
+            developer=[{"write": {f"f{n}.py": "1\n"}, "commit": f"{TITLE}\n\n- change {n}", "result": {"status": "done"}} for n in range(4)],
+            documenter=[{"result": {"status": "done"}} for _ in range(4)],
+            reviewer=[{"result": {"status": "needs_fix", "fix_requests": [fix]}} for _ in range(3)] + [{"result": {"status": "done"}}],
         )
         self.enqueue()
-        self.tick_until(lambda job: job["state"] == "waiting_on_you", limit=30)
-        job = self.job()
-        self.assertEqual(job["rounds"]["review"], 2)
-        self.assertIn("after 2 developer rounds", job["waiting"]["reason"])
+        self.tick_until(lambda job: job["state"] == "pr_open", limit=40)
         developer_prompts = [call["prompt"] for call in self.calls() if call["role"] == "developer"]
-        self.assertEqual(len(developer_prompts), 3)
+        self.assertEqual(len(developer_prompts), 4)
+        reviewer_prompts = [call["prompt"] for call in self.calls() if call["role"] == "reviewer"]
+        self.assertEqual(reviewer_prompts[0], f"/local-review --branch --headless --plan {self.plan}\n")
+        first_reviewed = run("git", "rev-parse", "HEAD~3", cwd=self.repo)
+        self.assertEqual(reviewer_prompts[1], f"/local-review auto --since {first_reviewed} --headless --plan {self.plan}\n")
         findings = developer_prompts[1].split("--findings ")[1].strip()
         self.assertIn("1. empty list crashes (`app.py:1`)", Path(findings).read_text())
-        self.control(self.hub.go, "ABC-400")
-        job = self.job()
-        self.assertEqual(job["state"], "developing")
-        self.assertEqual(job["next_run"]["args"][0], "--findings")
 
 
 class PullRequestTest(HubTest):
@@ -639,10 +636,12 @@ class PullRequestTest(HubTest):
         head = self.reach_pr_open()["pushed_sha"]
         self.tick()
         self.assertEqual(self.job()["pr"]["waiting_on"], ["no checks reported yet", "no approval yet"])
+        summary = {"id": 8, "user": {"login": "cubic-dev-ai[bot]", "type": "Bot"}, "body": "**0 issues found across 9 files.**", "state": "COMMENTED", "html_url": "r8", "submitted_at": iso(datetime.now(timezone.utc))}
+        self.update_gh(lambda state: state["api"].update({"repos/acme/widgets/pulls/100/reviews": [summary]}))
         self.green_view(head)
         self.tick()
         job = self.job()
-        self.assertEqual((job["state"], job["pr"]["waiting_on"]), ("ready", ["no approval yet"]))
+        self.assertEqual((job["state"], job["pr"]["waiting_on"], job["pr"]["seen"]), ("ready", ["no approval yet"], ["review:8"]))
         self.assertIn(f"! ABC-400: ready: PR #100 at {head[:12]}", self.events())
         with self.assertRaisesRegex(self.hub.HubError, "ready, not done"):
             self.control(lambda state: self.hub.merge(state, self.hub.find_job(state, "ABC-400")))
@@ -742,17 +741,6 @@ class PullRequestTest(HubTest):
         ready = self.job()
         self.assertEqual((ready["state"], ready["pushed_sha"]), ("ready", rebased["pushed_sha"]))
         self.assertEqual(ready["pr"]["waiting_on"], ["no approval yet"])
-
-    def test_pr_rounds_cap_parks_the_job(self):
-        self.reach_pr_open()
-        self.control(lambda state: self.hub.find_job(state, "ABC-400")["rounds"].update(pr=2))
-        settled = iso(datetime.now(timezone.utc) - timedelta(minutes=10))
-        comment = {"id": 9, "user": {"login": "alice", "type": "User"}, "body": "one more", "html_url": "u9", "created_at": settled}
-        self.update_gh(lambda state: state["api"].update({"repos/acme/widgets/issues/100/comments": [comment]}))
-        self.tick()
-        job = self.job()
-        self.assertEqual(job["state"], "waiting_on_you")
-        self.assertEqual(job["waiting"]["next_run"]["args"][0], "--comments")
 
     def other_clone_commits(self, name: str, content: str):
         other = self.root / "other"
@@ -934,7 +922,7 @@ class ControlTest(HubTest):
         self.enqueue()
         status = self.control(self.hub.status_text)
         self.assertIn("hub: not running", status)
-        self.assertIn(f"ABC-400  queued  rounds: review 0/2, PR 0/2  $0.00  {TITLE}", status)
+        self.assertIn(f"ABC-400  queued  rounds: review 0, PR 0  $0.00  {TITLE}", status)
         self.assertIn("1 open, 0 merged or closed", status)
         self.enqueue("fix: tidy the list", self.make_plan("second.md"))
         self.assertEqual(self.hub.statusline_text(self.hub.load_state()), "hub stopped · ABC-400 queued\ntidy-list queued")
@@ -1117,7 +1105,7 @@ class BoardTest(HubTest):
         page = self.page()
         self.assertIn('<li class="step done"><span class="dot">✓</span><span class="label">Review</span><span class="time">0 min</span></li>', page)
         self.assertIn('<li class="step warning"><span class="dot">!</span><span class="label">PR</span></li>', page)
-        self.assertIn('<div class="round"><p><strong>PR round 1/2</strong> · 1 new review comment(s)</p>', page)
+        self.assertIn('<div class="round"><p><strong>PR round 1</strong> · 1 new review comment(s)</p>', page)
         self.assertIn('<span class="mini warning"><span class="icon">!</span>Develop</span><span>→</span><span class="mini todo"><span class="icon"></span>Document</span>', page)
         self.assertIn('<span class="mini todo"><span class="icon"></span>Push</span>', page)
 
@@ -1132,7 +1120,7 @@ class BoardTest(HubTest):
         self.tick_until(lambda job: job["hold"] is not None)
         page = self.page()
         self.assertIn('<li class="step warning"><span class="dot">!</span><span class="label">Review</span><span class="time">0 min</span></li>', page)
-        self.assertIn("<strong>Review round 1/2</strong> · the reviewer asked for fixes", page)
+        self.assertIn("<strong>Review round 1</strong> · the reviewer asked for fixes", page)
         self.assertIn('<span class="mini warning"><span class="icon">!</span>Develop</span>', page)
         self.assertIn('<span class="mini todo"><span class="icon"></span>Review again</span>', page)
 

@@ -99,7 +99,6 @@ USAGE_COUNTERS = (
 )
 NO_TOTALS = {"cost_usd": 0, "model_usage": {}, "advisor_calls": 0}
 
-MAX_ROUNDS = 2
 MAX_ERRORS = 3
 TICK_SECONDS = 30
 GITHUB_POLL_SECONDS = 90
@@ -429,7 +428,8 @@ def spoke_prompt(job: dict, run: dict) -> str:
     if run["role"] == "developer":
         return " ".join(["/tdd-ticket", "--plan", job["plan"], *run["args"]])
     if run["role"] == "reviewer":
-        return f"/local-review --branch --headless --plan {job['plan']}"
+        scope = f"auto --since {job['reviewed_sha']}" if job.get("reviewed_sha") else "--branch"
+        return f"/local-review {scope} --headless --plan {job['plan']}"
     return fill(DOCUMENTER_PROMPT.read_text(), job)
 
 
@@ -638,11 +638,18 @@ def clean_after(job: dict, role: str, step: tuple) -> bool:
     return False
 
 
+def note_reviewed(job: dict) -> None:
+    """Remember the commit a finished review ended on, so the next review of this job covers only what came after."""
+    job["reviewed_sha"] = git_out(job["repo_path"], "rev-parse", "HEAD")
+
+
 def on_done(state: dict, job: dict, role: str, result: dict) -> None:
     if result.get("replies"):
         keep_replies(job, result["replies"])
     if result.get("report"):
         keep_report(job, result["report"])
+    if role == "reviewer":
+        note_reviewed(job)
     if job["state"] == DEVELOPING and not documenter_ready():
         event(job["id"], "documenter skipped: prompts/documenter.md or schemas/documenter.json is missing (build list item 4)", notice=True)
     step = step_after(job)
@@ -684,13 +691,11 @@ def on_needs_fix(state: dict, job: dict, role: str, result: dict) -> None:
         return
     if result.get("report"):
         keep_report(job, result["report"])
+    note_reviewed(job)
     findings = trigger_path(job, "findings.md")
     findings.write_text(fix_requests_text(result))
     step = (DEVELOPING, spoke_run("developer", "--findings", str(findings)))
     if not clean_after(job, role, step):
-        return
-    if job["rounds"]["review"] >= MAX_ROUNDS:
-        wait_on_you(job, f"the reviewer still asks for fixes after {MAX_ROUNDS} developer rounds ({findings})", step)
         return
     job["rounds"]["review"] += 1
     advance(job, step)
@@ -1030,6 +1035,8 @@ def rebase(state: dict, job: dict) -> Optional[Feedback]:
         note_once(job, f"rebased PR #{number} onto origin/{base}, but the push failed, so the rebase was undone: {error}")
         return None
     job["pr"]["head"] = job["pushed_sha"]
+    if job.get("reviewed_sha") == before:
+        job["reviewed_sha"] = job["pushed_sha"]
     event(job["id"], f"rebased PR #{number} onto origin/{base} and pushed {job['pushed_sha'][:12]}")
     return None
 
@@ -1174,6 +1181,11 @@ def new_comments(job: dict) -> list:
     return [c for c in comments if c["key"] not in seen and is_reviewer(c["author"], c["author_type"], me) and c["body"].strip()]
 
 
+def asks_for_work(item: dict) -> bool:
+    """False for a review bot's review body: it is the bot's summary, and its findings come as inline comments."""
+    return not (item["author"] in REVIEW_BOTS and item["key"].startswith("review:"))
+
+
 def settled(comments: list) -> bool:
     """No new comment for COMMENT_QUIET_SECONDS, so a reviewer's burst reaches the developer as one round."""
     return now() - max(iso_epoch(c["at"]) for c in comments) >= COMMENT_QUIET_SECONDS
@@ -1204,20 +1216,16 @@ def comments_feedback(job: dict, comments: list) -> Feedback:
 
 
 def request_developer(job: dict, feedback: Feedback) -> None:
-    """Send one PR problem to the developer, or park the job once the PR stage used its rounds."""
+    """Send one PR problem to the developer."""
     pr = job["pr"]
     for list_name, key in feedback.marks:
         pr[list_name].append(key)
     pr["ready_sha"] = ""
     pr["updated"] = False
     pr["waiting_on"] = []
-    step = (DEVELOPING, spoke_run("developer", *feedback.args))
-    if job["rounds"]["pr"] >= MAX_ROUNDS:
-        wait_on_you(job, f"PR #{pr['number']}: {feedback.label}, after {MAX_ROUNDS} developer rounds", step)
-        return
     job["rounds"]["pr"] += 1
-    advance(job, step)
-    event(job["id"], f"PR #{pr['number']}: {feedback.label}; developer round {job['rounds']['pr']}/{MAX_ROUNDS}", notice=True)
+    advance(job, (DEVELOPING, spoke_run("developer", *feedback.args)))
+    event(job["id"], f"PR #{pr['number']}: {feedback.label}; developer round {job['rounds']['pr']}", notice=True)
 
 
 def build_gaps(checks: list) -> list:
@@ -1332,7 +1340,8 @@ def poll_pr(state: dict, job: dict) -> None:
         request_developer(job, ci)
         return
     comments = new_comments(job)
-    if not comments:
+    if not any(asks_for_work(item) for item in comments):
+        pr["seen"] += [item["key"] for item in comments]
         update_readiness(state, job, view, gaps, behind)
     elif settled(comments):
         request_developer(job, comments_feedback(job, comments))
@@ -1666,7 +1675,7 @@ def requeue(state: dict, job: dict) -> None:
     if job["spoke"]:
         raise HubError(f"the {job['spoke']['role']} of {job['id']} is still running; `pause {job['id']}` and requeue once it ends")
     release_checkout(state, job)
-    job.update(state=QUEUED, next_run=None, hold=None, waiting=None, paused=False, rounds={"review": 0, "pr": 0}, network_retried=False)
+    job.update(state=QUEUED, next_run=None, hold=None, waiting=None, paused=False, rounds={"review": 0, "pr": 0}, network_retried=False, reviewed_sha="")
     event(job["id"], "requeued: it starts again with a fresh developer run", notice=True)
 
 
@@ -1756,7 +1765,7 @@ def job_lines(job: dict) -> list:
         parts.append(f"next: {job['next_run']['role']}")
     if job["paused"]:
         parts.append("paused")
-    parts.append(f"rounds: review {job['rounds']['review']}/{MAX_ROUNDS}, PR {job['rounds']['pr']}/{MAX_ROUNDS}")
+    parts.append(f"rounds: review {job['rounds']['review']}, PR {job['rounds']['pr']}")
     parts.append(f"${job['cost_usd']:.2f}")
     return ["  ".join(parts) + f"  {job['title']}"] + [f"    {detail}" for detail in job_details(job)]
 

@@ -1,7 +1,7 @@
 ---
 name: local-review
 description: Review local, not-yet-pushed changes the way pr-review reviews a PR, prove or disprove every possible failure (locally, or read-only against the real environments), ask the user right away what only they can decide, apply and verify each fix in the working tree, then run the project's own quality gates and full test suite, so the user only reads the final diff, commits and pushes. Project-agnostic, it learns each repo's standards, gates and test command at run time. Posts nothing and never commits. With --plan it also checks each planned test; with --headless it runs in claude -p for an orchestrator, returns questions as needs_decision and commits its fixes.
-argument-hint: "[low|medium|high|xhigh|max] [path] [--branch] [--no-tests] [--plan <file>] [--headless]"
+argument-hint: "[low|medium|high|xhigh|max|auto] [path] [--branch] [--since <rev>] [--no-tests] [--plan <file>] [--headless]"
 disable-model-invocation: true
 effort: high
 allowed-tools: Skill, Read, Edit, Write, Grep, Glob, AskUserQuestion, Bash(kubectl config *), Bash(kubectl --context * get *), Bash(kubectl --context * describe *), Bash(kubectl --context * logs *), Bash(git diff *), Bash(git status *), Bash(git log *), Bash(git show *), Bash(git blame *), Bash(git rev-parse *), Bash(git grep *), Bash(git ls-files *), Bash(gh search code *), Bash(gh issue view *), Bash(python3 -I ${CLAUDE_SKILL_DIR}/scripts/local_review.py *)
@@ -56,13 +56,15 @@ the project's own gates and tests. The working tree is the only output: the user
 ## 1. Scope and snapshot
 
 Parse `$ARGUMENTS`: an effort level for `code-review` (none: `xhigh`, whatever the `effort:` line
-in `## Size` says), an
+in `## Size` says; `auto`: the level that `effort:` line gives), an
 optional path that narrows the review (gates and tests still cover the whole change),
-`--branch`, `--no-tests`, `--plan <file>` (a plan whose `## Decisions` and `## Out of scope` are
+`--branch`, `--since <rev>` (review only the commits since `<rev>`, for a branch whose earlier
+commits a previous run reviewed; gates and tests still cover the whole change),
+`--no-tests`, `--plan <file>` (a plan whose `## Decisions` and `## Out of scope` are
 settled, and whose `## Tests` the review checks), `--headless` (see Headless mode).
 
 Run, from the repo you're working in (add `--repo <dir>` when the session's working directory is
-outside it, `--branch` when given):
+outside it, `--branch` or `--since <rev>` when given):
 
 ```
 python3 -I ${CLAUDE_SKILL_DIR}/scripts/local_review.py prepare
@@ -73,6 +75,8 @@ scope:
 
 - uncommitted changes exist: those, against `HEAD`
 - clean tree, unpushed commits: those, against the upstream
+- `--since <rev>`: the commits since `<rev>`, plus uncommitted changes. If HEAD does not descend
+  from `<rev>` (a rebase moved it), the scope is the whole branch, and the `scope:` line says so
 - `--branch`, or clean with nothing unpushed: the branch since it left the default branch
 - nothing: print its line and stop
 
@@ -282,6 +286,8 @@ findings, the first line is `No findings — checked <what>`, and the gates and 
 
 `--headless` runs this review in `claude -p`, started by an orchestrator (the hub) as the step
 between the developer and the pull request, usually as `--branch --headless --plan <file>`.
+A later round of the same job comes as `auto --since <rev> --headless --plan <file>`: the
+earlier commits are reviewed, so review only the new ones, at the effort their size gives.
 Nobody reads this conversation while it runs: the run's last message is its result, and every
 question goes there. Steps 1 to 7 apply, with these changes:
 

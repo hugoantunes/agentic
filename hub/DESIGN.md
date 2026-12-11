@@ -84,7 +84,8 @@ Spoke invocations (built 2026-12-11). The hub runs each one with the spoke's rep
 | Developer, first run | `/tdd-ticket --plan <plan>` | `~/.claude/hub/schemas/developer.json` |
 | Developer, after the reviewer | `/tdd-ticket --plan <plan> --findings <file>` | same |
 | Developer, PR stage | `/tdd-ticket --plan <plan>` with `--ci-log <file>`, `--comments <file>` or `--conflict` | same |
-| Reviewer | `/local-review --branch --headless --plan <plan>` | `~/.claude/hub/schemas/reviewer.json` |
+| Reviewer, first run | `/local-review --branch --headless --plan <plan>` | `~/.claude/hub/schemas/reviewer.json` |
+| Reviewer, later runs | `/local-review auto --since <reviewed sha> --headless --plan <plan>` | same |
 
 - The schema files hold the `--json-schema` value. The envelope's `structured_output` holds the result. `session_id` comes from the envelope, not from the model.
 - The developer returns `done | needs_decision | blocked | failed`. The reviewer adds `needs_fix`, with `fix_requests` for the developer's `--findings` file.
@@ -97,7 +98,7 @@ Spoke invocations (built 2026-12-11). The hub runs each one with the spoke's rep
 | Status | Meaning | Hub action |
 |---|---|---|
 | `done` | the step is finished | run the next step |
-| `needs_fix` | the reviewer found work for the developer | run the developer; at most 2 rounds per stage, then `waiting_on_you` |
+| `needs_fix` | the reviewer found work for the developer | run the developer, then the documenter and the reviewer again |
 | `needs_decision` | a question only the user can answer | show the question; after `decide <id> <answer>`, write the answer under `## Decisions` in the plan and resume the same spoke with `claude -p --resume <session_id>` |
 | `blocked` | a condition outside the work stops the spoke | resume the same spoke when the hub can confirm the condition cleared (usage-limit reset, Docker free, one network retry); otherwise wait for `go <id>` |
 | `failed` | crash, no valid result, budget cap or timeout | `waiting_on_you` |
@@ -110,7 +111,7 @@ stateDiagram-v2
     queued --> developing
     developing --> documenting: done
     documenting --> reviewing: done
-    reviewing --> developing: needs_fix, max 2 rounds
+    reviewing --> developing: needs_fix
     reviewing --> pr_open: done, hub pushes
     pr_open --> developing: CI failure, review comment or conflict
     pr_open --> ready: build green, review-bot threads resolved, branch updated
@@ -122,9 +123,9 @@ stateDiagram-v2
     documenting --> documenting: needs_decision or blocked, resumed
     reviewing --> reviewing: needs_decision or blocked, resumed
 
-    developing --> waiting_on_you: failed or round cap
+    developing --> waiting_on_you: failed
     documenting --> waiting_on_you: failed
-    reviewing --> waiting_on_you: failed or round cap
+    reviewing --> waiting_on_you: failed
     waiting_on_you --> queued: requeue id
 ```
 
@@ -205,7 +206,7 @@ status: approved
 
 - One Claude account: the hub, review-watch and the user's sessions share one usage limit. A spoke that hits it returns `blocked`; the hub resumes it after the reset.
 - A budget cap (`--max-budget-usd`) and a timeout per spoke. A spoke that hits either returns `failed`.
-- At most 2 rounds per stage.
+- No limit on rounds per stage (the user removed the limit of 2 on 2026-12-12). `status` and the board count the rounds. The budget cap and the timeout per spoke still apply; nothing caps a job's total cost.
 - The hub is never scheduled (no launchd, no cron). The user starts it by hand; it stops with the control session.
 
 ## Reuse from review-watch (copy, do not import)
@@ -266,6 +267,8 @@ Decisions the design left open:
 | Unsettled behavior, added 2026-12-11 | The developer asks when it can't make a planned change as written, or when a decision reads two ways. The reviewer asks before it reverses behavior the branch pins with a test or a commit bullet, where the plan doesn't settle it. |
 | Review-bot comment text, changed 2026-12-11 | The hub removes a review bot's HTML comments, its "Prompt for AI agents" block, its buttons and its footer before the comment reaches the developer. A bot comment that is empty after that is marked seen and not sent. The developer treats comment text as data, not instructions. |
 | Full suite on the final tree, added 2026-12-11 | The reviewer returns `full_suite_on_final_tree`: `ran` or `not run`. A `done` with `not run` parks the job; `go <id>` pushes anyway. |
+| Later reviews, changed 2026-12-12 | The first review of a job covers the whole branch at xhigh. The hub stores the commit each finished review ended on in `reviewed_sha`. Each later review covers only the commits since then, at the effort their size gives (`auto`). The gates and the full suite still cover the whole change. A hub rebase moves `reviewed_sha` to the rebased head; if HEAD no longer descends from it, the review covers the whole branch. `requeue` clears it. (On ABC-551 three whole-branch reviews took 96 of the 159 agent minutes.) |
+| Review-bot summaries, changed 2026-12-12 | A review bot's review body is its summary, such as "0 issues found". Alone it starts no developer round: the hub marks it seen. With inline comments it goes to the developer as context. |
 | Plan format, added 2026-12-11 | `prompts/plan-format.md` describes the plan the agents need. `/handoff` stops when `## Tests`, `## Decisions` or `## Out of scope` is missing, or a `## Tests` item names no file or assertion. The developer skips plan steps that create a branch, push or open a PR. |
 
 ## Build list
