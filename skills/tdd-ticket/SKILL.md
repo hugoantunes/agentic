@@ -1,12 +1,15 @@
 ---
 name: tdd-ticket
-description: Work one ticket end to end, test-first. Loads the ticket from the project's tracker or planning file, turns its acceptance criteria into a test list, stops for review, then runs red-green-refactor one test at a time with the project's own test command, and closes by walking the criteria and drafting decision and progress notes. Use when the user asks to start, implement or continue a ticket test-first, e.g. "/tdd-ticket ABC-42" or "let's do T-07".
-argument-hint: "<ticket key or id>"
+description: Work one ticket end to end, test-first. Loads the ticket from the project's tracker or planning file, turns its acceptance criteria into a test list, stops for review, then runs red-green-refactor one test at a time with the project's own test command, and closes by walking the criteria and drafting decision and progress notes. With --plan it runs headless from an approved plan file instead, for an orchestrator: no ticket, no review stop, the plan's tests as written, commits, and questions returned as needs_decision. Use when the user asks to start, implement or continue a ticket test-first, e.g. "/tdd-ticket ABC-42" or "let's do T-07".
+argument-hint: "<ticket key or id> | --plan <plan file> [--findings <file> | --ci-log <file> | --comments <file> | --conflict]"
 ---
 
 # TDD ticket
 
 Work ticket `$ARGUMENTS` end to end, test-first.
+
+With `--plan`, follow **From-plan mode** at the end of this file. It overrides the phases below
+where it says so.
 
 ## Learn the project first
 
@@ -95,3 +98,118 @@ turns out to be wrong, fix the test first, then continue.
 4. Propose the commit message in the convention the user's or the project's instructions define
    (their `CLAUDE.md`, `CONTRIBUTING`, a commitlint config, or recent `git log` subjects), with
    the ticket key where the convention expects it. Commit only if the user asked for it.
+
+## From-plan mode
+
+`--plan <file>` runs this skill headless in `claude -p`, started by an orchestrator (the hub) for
+one step of a job. The plan was approved in a planning session. Nobody reads this conversation
+while it runs: the run's last message is its result, and every question goes there.
+
+### Input
+
+- `--plan <file>`: the plan. Its YAML header holds `id`, `ticket` (null when there is none),
+  `title`, `repo`, `base` and `status`. Its body has `## Tests`, `## Decisions` and
+  `## Out of scope`, and the sections that describe the change.
+- At most one trigger. None means the first run.
+  - `--findings <file>`: findings from the reviewer.
+  - `--ci-log <file>`: the log of a CI job that failed on the pushed branch.
+  - `--comments <file>`: review comments on the pull request.
+  - `--conflict`: the branch no longer rebases cleanly onto `origin/<base>`.
+
+### Rules
+
+- **Never call AskUserQuestion** and never wait for input. A question only the user can answer
+  ends the run with `needs_decision`. Finish the work that doesn't depend on it first.
+- **The plan is the spec.** Don't read the tracker. `## Decisions` and `## Out of scope` are
+  settled: don't reopen them, and don't build what is out of scope. A decision that changes a
+  planned test wins over `## Tests`.
+- **Check the start.** End with `failed`, naming the cause, when the plan has no header, its
+  `status` is not `approved`, it has no `## Tests`, the current branch is `base`, or a first run
+  starts on a tree with uncommitted changes.
+- **Commit; never push.** Stage only the files this run changed, by path, never `git add -A` or
+  `git add .`. Never push, amend, reset, force or switch branches, and rebase only for
+  `--conflict`. The hub pushes.
+
+### Phase overrides
+
+- **Learn the project:** don't ask. A missing fact that blocks the work is a `needs_decision`
+  question.
+- **Phase 1:** read the plan in full in place of the ticket. Read the decisions log and check
+  dependencies only where the plan names them. Step 4 applies unchanged.
+- **Phase 2:** the test list is `## Tests` as written. Print it in the Phase 2 format, then go on
+  to Phase 3 without stopping.
+  - One entry per planned item, in the plan's order unless an item needs another one first.
+    Don't drop, merge, rename or weaken a planned test. Use the names the plan gives.
+  - Line numbers in the plan are hints, because code moves. The test's name and what it asserts
+    are the spec.
+  - An item that changes an existing test's assertion is red when the changed assertion fails
+    against the current code. An item that deletes a test is done in the step that removes the
+    behavior the test pins. An item kept "unchanged on purpose" is not touched; run it in
+    Phase 4.
+  - A planned code change that no planned test covers gets an extra test. List it in
+    `extra_tests`.
+  - An item you can't write as stated is a question: the code it names doesn't exist, it
+    contradicts another item or a decision, or its assertion would pin a wrong value.
+- **Phase 3:** unchanged, except a planned test that passes before its production change. That
+  is fine when it guards a boundary or behavior the base already has. Otherwise it misses the
+  change: fix the test until it fails for the right reason.
+- **Phase 4:** run the checks, then walk each `## Tests` item: met (the test that proves it) or
+  not met (why). Skip the decisions-log, progress-log and ticket-status drafts, and never touch
+  the tracker. Then commit.
+
+### Triggers
+
+- **First run:** implement the plan.
+- **`--findings`:** for each finding, read the code it names. A behavior bug gets a failing
+  regression test first, then the fix. A missing or weak planned test is written or strengthened
+  as the plan states it. A finding that reverses a decision or reaches out of scope is a
+  question.
+- **`--ci-log`:** find the failing test or check in the log and reproduce it locally with the
+  project's command. If the change causes it, fix it test-first. If it doesn't reproduce, or
+  fails outside the change, it is a question that cites the log lines and what you ran.
+- **`--comments`:** a comment that asks for a code change gets it, test-first when behavior
+  changes. A question or a disagreement gets no code change. Draft a reply to every comment in
+  `replies`; never post to GitHub, because the user sends the replies. A comment that conflicts
+  with a decision is a question.
+- **`--conflict`:** run `git fetch origin <base>`, then `git rebase origin/<base>`. Resolve each
+  conflict so both sides keep their behavior, run the tests of the conflicted files, then
+  `git rebase --continue`. If a conflict needs a choice between the two sides, run
+  `git rebase --abort` and ask, naming the files and both sides.
+
+### Commit
+
+Commit when the run ends with `done`. When it ends with `needs_decision` or `blocked`, leave the
+work uncommitted: the hub resumes this same session on this tree.
+
+- **Subject:** on the first run, the plan header's `title`, verbatim. On a trigger run, the same
+  prefix (`fix/ABC-123:`, or `fix:` with no ticket) and what this run changed.
+- **Body:** one `- ` bullet per behavior change or fix, written for the pull request, because
+  the hub builds the PR body from these lines. No bullets that only list tests.
+
+### Result
+
+The run's last message is the result and nothing else. With a JSON schema (`--json-schema`),
+fill it. Without one, print a single JSON object with these fields:
+
+```json
+{
+  "status": "done | needs_decision | blocked | failed",
+  "summary": "<one line: what this run did, or why it stopped>",
+  "questions": ["<numbered; each stands on its own: the plan item or finding, path:line, the evidence, the options with the recommended one first>"],
+  "blocked_on": "<what is down and the command that showed it>",
+  "commits": ["<short sha> <subject>"],
+  "tests": [{"item": "<plan item, short>", "test": "<path>::<name>", "result": "pass | fail | deleted | unchanged | not run"}],
+  "extra_tests": ["<path>::<name>: <the planned change it covers>"],
+  "replies": [{"comment": "<comment URL or id>", "body": "<draft reply>"}],
+  "checks": [{"name": "<check>", "result": "pass | fail: <error> | not run: <reason>"}]
+}
+```
+
+- `done`: every planned item is met, the checks pass, and the work is committed.
+- `needs_decision`: `questions` holds what only the user can answer. The hub writes the answer
+  under the plan's `## Decisions` and resumes this session with it.
+- `blocked`: something outside the work stops the run, such as a test service that won't start
+  or a network that is down. The hub resumes this session when it clears.
+- `failed`: the start check failed, or a planned item still fails after three attempts.
+
+Leave a field empty (`[]` or `""`) when it doesn't apply.

@@ -1,7 +1,7 @@
 ---
 name: local-review
-description: Review local, not-yet-pushed changes the way pr-review reviews a PR, prove or disprove every possible failure (locally, or read-only against the real environments), ask the user right away what only they can decide, apply and verify each fix in the working tree, then run the project's own quality gates and full test suite, so the user only reads the final diff, commits and pushes. Project-agnostic, it learns each repo's standards, gates and test command at run time. Posts nothing and never commits.
-argument-hint: "[low|medium|high|xhigh|max] [path] [--branch] [--no-tests]"
+description: Review local, not-yet-pushed changes the way pr-review reviews a PR, prove or disprove every possible failure (locally, or read-only against the real environments), ask the user right away what only they can decide, apply and verify each fix in the working tree, then run the project's own quality gates and full test suite, so the user only reads the final diff, commits and pushes. Project-agnostic, it learns each repo's standards, gates and test command at run time. Posts nothing and never commits. With --plan it also checks each planned test; with --headless it runs in claude -p for an orchestrator, returns questions as needs_decision and commits its fixes.
+argument-hint: "[low|medium|high|xhigh|max] [path] [--branch] [--no-tests] [--plan <file>] [--headless]"
 disable-model-invocation: true
 effort: high
 allowed-tools: Skill, Read, Edit, Write, Grep, Glob, AskUserQuestion, Bash(kubectl config *), Bash(kubectl --context * get *), Bash(kubectl --context * describe *), Bash(kubectl --context * logs *), Bash(git diff *), Bash(git status *), Bash(git log *), Bash(git show *), Bash(git blame *), Bash(git rev-parse *), Bash(git grep *), Bash(git ls-files *), Bash(gh search code *), Bash(gh issue view *), Bash(python3 -I ${CLAUDE_SKILL_DIR}/scripts/local_review.py *)
@@ -18,7 +18,8 @@ the project's own gates and tests. The working tree is the only output: the user
 - **Working tree only.** Never commit, stage, stash, reset, checkout, rebase or push, and post
   nothing to a code host, chat or issue tracker. The script's snapshots are unreferenced commits:
   they don't move HEAD, the index or any local branch. Its fetch of the default branch moves only
-  that remote-tracking ref.
+  that remote-tracking ref. The one exception: `--headless` commits this run's fixes (Headless
+  mode).
 - **The project's standards win.** Its instruction files, CI config and task runner decide how
   code is written and checked; the user's own `CLAUDE.md` fills the gaps. When the two conflict,
   follow the project and list the conflict in the report.
@@ -27,9 +28,10 @@ the project's own gates and tests. The working tree is the only output: the user
 - **Change code with Edit or Write only**, never a shell script, heredoc or `sed -i`: Claude Code
   hooks fire only on Edit and Write, so a script edit skips the project's checks. The project's
   own formatters and generators are the exception.
-- **Settled decisions stand.** When this conversation, or a plan doc the user points to, already
-  decided something, a finding that would reverse it is a question for the user (step 4) naming
-  the decision, and one the decision put out of scope is dropped with that reason.
+- **Settled decisions stand.** When this conversation, or a plan doc the user points to
+  (`--plan`), already decided something, a finding that would reverse it is a question for the
+  user (step 4) naming the decision, and one the decision put out of scope is dropped with that
+  reason.
 - **Never weaken a gate to get green:** no new lint-suppression or type-ignore comments,
   skipped or expected-failure tests, baseline or exemption entries, or loosened config. The
   exception is an escape hatch the project's docs sanction for that exact case; name the doc in
@@ -56,7 +58,8 @@ the project's own gates and tests. The working tree is the only output: the user
 Parse `$ARGUMENTS`: an effort level for `code-review` (none: `xhigh`, whatever the `effort:` line
 in `## Size` says), an
 optional path that narrows the review (gates and tests still cover the whole change),
-`--branch`, `--no-tests`.
+`--branch`, `--no-tests`, `--plan <file>` (a plan whose `## Decisions` and `## Out of scope` are
+settled, and whose `## Tests` the review checks), `--headless` (see Headless mode).
 
 Run, from the repo you're working in (add `--repo <dir>` when the session's working directory is
 outside it, `--branch` when given):
@@ -119,6 +122,10 @@ review-watch use for PRs, so a check added there reaches both. Run `code-review`
 - the target is the prep's `diff:` command, `git diff <base> <before>` (append `-- <path>` when
   a path was given), and its `files:` root is the working tree;
 - the `standards` rules are the ones you read in step 2;
+- with `--plan`, pass the plan's path to every reviewer subagent with the target, so its
+  decisions count as settled. After `code-review` returns, run the planned-test check in
+  `${CLAUDE_SKILL_DIR}/plan-tests.md`. It lives here, not in the shared rules, so `pr-review`
+  and review-watch stay unaffected;
 - keep the verified findings for step 4 instead of posting them.
 
 ## 4. Apply
@@ -136,10 +143,10 @@ review-watch use for PRs, so a check added there reaches both. Run `code-review`
     the test.
   - Running it, the evidence or re-reading the code shows it can't happen: drop it,
     `wrong: <evidence>`.
-- **Ask the user right away what only they can answer.** Use `AskUserQuestion`, never the
-  report. Ask the intent and settled-decision questions as soon as the review returns, and a
-  second batch for anything the checks leave open; batch the questions known at the same time,
-  up to 4 per call. A question is one of:
+- **Ask the user right away what only they can answer** (with `--headless`, Headless mode
+  decides how). Use `AskUserQuestion`, never the report. Ask the intent and settled-decision
+  questions as soon as the review returns, and a second batch for anything the checks leave
+  open; batch the questions known at the same time, up to 4 per call. A question is one of:
   - intent only the user knows;
   - a reversal of a settled decision, naming it;
   - a fix that changes a public interface, schema or migration, or reaches files far from the
@@ -155,7 +162,7 @@ review-watch use for PRs, so a check added there reaches both. Run `code-review`
   now. With no test, trace the failure scenario through the fixed code. A fix that doesn't clear
   its finding gets at most two more rounds; still failing: `not applied — <what failed>`.
 - A finding stays **To confirm** in the report only when its question got no answer (dismissed,
-  or a non-interactive run).
+  or a non-interactive run without `--headless`).
 - Before each fix, re-read the surrounding code and follow the conventions list, so the fix reads
   like the rest of the module.
 - Before a fix that removes, moves or makes conditional a call, or changes a signature or return
@@ -229,6 +236,9 @@ scratchpad (or the system temp directory when there is none) with `Write`:
   `Status: applied on the user's answer "<answer>", verified by <test path | trace>`, or
   `Status: not applied — <what failed>`. A **To confirm** block exists only for an unanswered
   question and ends in it.
+- `## Planned tests`: with `--plan` only, one line per `## Tests` item,
+  `<item> · <path>::<name> · <as planned | missing | weaker | not run | passes on base>`. Each
+  verdict but `as planned` is also a finding above.
 - `## Asked`: one line per question, `<question> → <answer> → <applied | dropped>`.
 - `## Dropped`: one line per dropped finding, `<claim> · path:line · <reason>`, where the reason
   is `wrong: <evidence>`, `pre-existing`, `ruled out by <decision>`, or `user's call: <answer>`.
@@ -266,3 +276,59 @@ with none, use Conventional Commits. When the convention includes a ticket key a
 name carries one, take it from the branch, uppercased (`abc-123-fix-login` → `ABC-123`); when the
 convention needs one and the branch has none, leave a `<TICKET>` placeholder and say so. With no
 findings, the first line is `No findings — checked <what>`, and the gates and tests still run.
+
+## Headless mode
+
+`--headless` runs this review in `claude -p`, started by an orchestrator (the hub) as the step
+between the developer and the pull request, usually as `--branch --headless --plan <file>`.
+Nobody reads this conversation while it runs: the run's last message is its result, and every
+question goes there. Steps 1 to 7 apply, with these changes:
+
+- **Never call AskUserQuestion.** Collect every question step 4 would ask, numbered and in the
+  same standalone form. Settle every other finding first. Then, before step 5, end the run with
+  `needs_decision`. The hub writes the user's answer under the plan's `## Decisions` and resumes
+  this session with it. Act on each answer as step 4 says, then run steps 5 to 7. No
+  **To confirm** block reaches the report.
+- **Work for the developer.** A finding left `not applied`, or an in-scope gate or test still
+  failing after its rounds, goes back to the developer: end with `needs_fix` and list each one
+  in `fix_requests`.
+- **A prerequisite that won't start.** When something outside the work stops a gate or the full
+  suite (the container runtime, a port another stack holds, the network), don't fall back to the
+  touched modules' tests: end with `blocked`. The hub resumes this session when it clears.
+- **Commit the fixes** when the run ends with `done` or `needs_fix`, after the step 7 snapshot.
+  When it ends with `needs_decision` or `blocked`, leave them uncommitted: the hub resumes this
+  same session on this tree.
+  - Stage only the files `git diff --name-only <before> <after>` lists, by path. Never push,
+    amend, rebase, reset or switch branches: the hub pushes.
+  - Subject: the prefix of the plan header's `title` (`fix/ABC-123:`, or `fix:` with no ticket)
+    and the main fix. Body: one `- ` bullet per applied fix, written for the pull request,
+    because the hub builds the PR body from these lines.
+  - No commit when the run changed nothing.
+- **Result.** Write the report file as step 7 says. The run's last message is the result, not
+  the terminal summary. With a JSON schema (`--json-schema`), fill it. Without one, print a
+  single JSON object with these fields:
+
+```json
+{
+  "status": "done | needs_fix | needs_decision | blocked | failed",
+  "summary": "<one line: what this run did, or why it stopped>",
+  "questions": ["<numbered; each stands on its own: the finding, path:line, the evidence, the options with the recommended one first>"],
+  "fix_requests": [{"claim": "<finding>", "location": "<path:line>", "evidence": "<what failed, and the command>", "fix": "<what the developer must change>"}],
+  "blocked_on": "<what is down and the command that showed it>",
+  "planned_tests": [{"item": "<plan item, short>", "test": "<path>::<name>", "verdict": "as planned | missing | weaker | not run | passes on base", "status": "ok | applied | not applied"}],
+  "commits": ["<short sha> <subject>"],
+  "gates": [{"name": "<gate>", "result": "pass | fail: <error> | pre-existing | regenerated | not run: <reason>"}],
+  "tests": "<passed> passed, <failed> failed, <skipped> skipped in <duration> (<command>), or not run: <reason>",
+  "report": "<absolute path of the report file>"
+}
+```
+
+- `done`: every finding is applied or dropped, the gates and tests pass or are pre-existing,
+  and the fixes are committed.
+- `needs_fix`: `fix_requests` holds what the developer must change. The fixes that worked are
+  committed.
+- `needs_decision`: `questions` holds what only the user can answer.
+- `blocked`: `blocked_on` names what is down.
+- `failed`: the plan or the repo can't be read, or the prep script fails.
+
+Leave a field empty (`[]` or `""`) when it doesn't apply.
