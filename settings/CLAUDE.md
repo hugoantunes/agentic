@@ -53,6 +53,7 @@ Don't declare code "correct" or "ship it" off a partial or piecemeal check — a
 
 When asked to give a commit message, keep it concise:
 - Header format: `<type>/ticket-number: <subject>` where type is fix/feat/chore/refactor/etc — e.g. `fix/ABC-123: NUMBER mask corrupts large values`.
+- With no ticket, use `<type>: <subject>`. Never invent a ticket number.
 - Body is bullet points, not prose paragraphs.
 
 # Delegation
