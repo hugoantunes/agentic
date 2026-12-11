@@ -38,3 +38,20 @@ After `code-review` returns, check each planned test yourself:
    the code or the plan. That holds even when the test already follows the rest of the plan:
    the user approved the plan, so only the user amends it.
 5. In `## Checked and clean`, give the count: `planned tests: <n> of <m> as planned`.
+
+## Tests outside the plan
+
+The diff can add or change tests the plan doesn't list: the developer's extra tests, and tests
+written for findings, CI failures or review comments. Check each one, and each test this run
+adds for its own fixes:
+
+1. It meets step 3 above, with "what the plan says" read as "the behavior its name and body
+   claim".
+2. It asserts something no other test asserts. Read the tests of the same code, in the diff and
+   in the files it touches. A test is redundant when another test already makes the same
+   assertion on the same inputs, or when removing it would let no wrong behavior pass.
+3. A test that fails step 3 is a **Must fix**, category `test-coverage`: strengthen it until it
+   fails against the broken or base code. A redundant test is **Optional**, category
+   `test-coverage`: delete it, or merge its one new assertion into the test it repeats. Never
+   delete or merge a test the plan lists.
+4. In `## Checked and clean`, give the count: `other tests: <n> checked, <m> redundant`.

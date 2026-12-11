@@ -154,6 +154,11 @@ while it runs: the run's last message is its result, and every question goes the
     Phase 4.
   - A planned code change that no planned test covers gets an extra test. List it in
     `extra_tests`.
+  - Every test you add outside the plan, on any trigger, must earn its place. It calls the real
+    code, not a mock or stub of it. It asserts exact values. It asserts something no existing
+    test asserts: read the tests of that code first, and when one already covers the case, add
+    your assertion to it or write no test. A test written only to raise the count is not
+    allowed.
   - An item you can't write as stated is a question: the code it names doesn't exist, it
     contradicts another item or a decision, or its assertion would pin a wrong value.
 - **Phase 3:** unchanged, except a planned test that passes before its production change. That
