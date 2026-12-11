@@ -1,10 +1,10 @@
 ---
 name: local-review
-description: Review local, not-yet-pushed changes the way pr-review reviews a PR, reproduce every possible failure, apply and verify each fix in the working tree, then run the project's own quality gates and full test suite, so the user only reads the final diff, commits and pushes. Project-agnostic, it learns each repo's standards, gates and test command at run time. Posts nothing and never commits.
+description: Review local, not-yet-pushed changes the way pr-review reviews a PR, prove or disprove every possible failure (locally, or read-only against the real environments), ask the user right away what only they can decide, apply and verify each fix in the working tree, then run the project's own quality gates and full test suite, so the user only reads the final diff, commits and pushes. Project-agnostic, it learns each repo's standards, gates and test command at run time. Posts nothing and never commits.
 argument-hint: "[low|medium|high|xhigh|max] [path] [--branch] [--no-tests]"
 disable-model-invocation: true
 effort: high
-allowed-tools: Skill, Read, Edit, Write, Grep, Glob, Bash(git diff *), Bash(git status *), Bash(git log *), Bash(git show *), Bash(git blame *), Bash(git rev-parse *), Bash(git grep *), Bash(git ls-files *), Bash(gh search code *), Bash(gh issue view *), Bash(python3 -I ${CLAUDE_SKILL_DIR}/scripts/local_review.py *)
+allowed-tools: Skill, Read, Edit, Write, Grep, Glob, AskUserQuestion, Bash(kubectl config *), Bash(kubectl --context * get *), Bash(kubectl --context * describe *), Bash(kubectl --context * logs *), Bash(git diff *), Bash(git status *), Bash(git log *), Bash(git show *), Bash(git blame *), Bash(git rev-parse *), Bash(git grep *), Bash(git ls-files *), Bash(gh search code *), Bash(gh issue view *), Bash(python3 -I ${CLAUDE_SKILL_DIR}/scripts/local_review.py *)
 ---
 
 # Local review
@@ -28,16 +28,24 @@ the project's own gates and tests. The working tree is the only output: the user
   hooks fire only on Edit and Write, so a script edit skips the project's checks. The project's
   own formatters and generators are the exception.
 - **Settled decisions stand.** When this conversation, or a plan doc the user points to, already
-  decided something, a finding that would reverse it goes to **To confirm** naming the decision,
-  and one the decision put out of scope is dropped with that reason.
+  decided something, a finding that would reverse it is a question for the user (step 4) naming
+  the decision, and one the decision put out of scope is dropped with that reason.
 - **Never weaken a gate to get green:** no new lint-suppression or type-ignore comments,
   skipped or expected-failure tests, baseline or exemption entries, or loosened config. The
   exception is an escape hatch the project's docs sanction for that exact case; name the doc in
   the report.
-- **Stay local.** Run what the project documents for local use, including starting its own
-  services the documented way (its compose file, its recipe). No system installs, container
-  runtime or OS setting changes, remote environments or deploys. A gate that needs one is
-  "not run" with the reason.
+- **Gates and tests stay local.** Run what the project documents for local use, including
+  starting its own services the documented way (its compose file, its recipe). No system
+  installs, container runtime or OS setting changes, or deploys. A gate that needs a remote
+  environment is "not run" with the reason.
+- **Remote environments are read-only evidence.** To settle a finding, read the deployed
+  reality: `kubectl --context <ctx> get|describe|logs` for config, env vars, images, jobs and
+  errors; read-only database queries; the project's observability tool for logs, traces and
+  error rates; HTTP GETs. Find contexts and namespaces in the project's docs, your memory of it,
+  or `kubectl config get-contexts`. Start with staging; read production when the finding is
+  about production data or config. Never mutate: no `kubectl
+  apply|delete|patch|scale|rollout|edit`, no database writes, no queue publishes, no deploys.
+  `kubectl exec` only runs a read-only command or query.
 - **Report only what ran.** A gate or test you did not run is `not run — <reason>`, never a pass.
 - **Keep it cheap.** Batch independent calls in one turn, read large files by section, and use
   the runner's quiet output flags (e.g. `-q --tb=short` for pytest, `--silent` for npm) so
@@ -115,34 +123,52 @@ review-watch use for PRs, so a check added there reaches both. Run `code-review`
 
 ## 4. Apply
 
-- **Settle every finding before you answer.** Never stop mid-run to ask: the report in step 7
-  is the only answer, and it comes after every fix is applied and verified.
-- **Reproduce each possible failure.** A **To confirm** that asks whether something breaks is
-  not a question for the user: the working tree is here, so prove it. Write a test in the
-  module's style that shows the failure, or run the code path with the project's tools.
-  - It fails: it becomes a **Must fix**. Apply the fix and keep the test.
-  - Running it or re-reading the code shows it can't happen: drop it, `wrong: <why>`.
-  - It can't run locally (CI-only resource, remote service): it stays **To confirm**, naming
-    what blocked it.
+- **Settle every finding in this run.** This session fixes what the review finds, so the report
+  leaves nothing open. Evidence settles a finding; when evidence can't, the user's answer does.
+- **Prove each possible failure.** A **To confirm** that asks whether something breaks is not a
+  question for the user: find out.
+  - Locally first: write a test in the module's style that shows the failure, or run the code
+    path with the project's tools.
+  - When it turns on deployed state (env vars, config, data shape, a consumer's behavior, a
+    worker or queue setup), check the remote environment read-only (ground rules) and cite what
+    you ran.
+  - It fails, or the evidence shows it would: it becomes a **Must fix**. Apply the fix and keep
+    the test.
+  - Running it, the evidence or re-reading the code shows it can't happen: drop it,
+    `wrong: <evidence>`.
+- **Ask the user right away what only they can answer.** Use `AskUserQuestion`, never the
+  report. Ask the intent and settled-decision questions as soon as the review returns, and a
+  second batch for anything the checks leave open; batch the questions known at the same time,
+  up to 4 per call. A question is one of:
+  - intent only the user knows;
+  - a reversal of a settled decision, naming it;
+  - a fix that changes a public interface, schema or migration, or reaches files far from the
+    diff, offering the proposed fix;
+  - a caller the fix would break and can't cover, naming its `path:line`;
+  - a failure neither local nor remote checks could settle, naming what you ran and what blocked
+    the rest.
+  Each question stands on its own: the finding, its `path:line`, the evidence so far, and the
+  options, recommended first. Keep working on the other findings while you wait. Then act on the
+  answer: apply and verify the fix, or drop it as `user's call: <answer>`.
 - Fix every **Must fix** and **Optional** finding.
 - **Verify each fix before the next one.** Rerun the test that showed the failure; it must pass
   now. With no test, trace the failure scenario through the fixed code. A fix that doesn't clear
   its finding gets at most two more rounds; still failing: `not applied — <what failed>`.
-- **To confirm** left in the report is only: intent only the user knows, a reversal of a settled
-  decision, a fix this step refuses (below), or a failure that can't run locally.
+- A finding stays **To confirm** in the report only when its question got no answer (dismissed,
+  or a non-interactive run).
 - Before each fix, re-read the surrounding code and follow the conventions list, so the fix reads
   like the rest of the module.
 - Before a fix that removes, moves or makes conditional a call, or changes a signature or return
   value, run the `## Callers` check of `${CLAUDE_SKILL_DIR}/../pr-review/review-rules.md` on the
-  fix. If a caller would lose the behavior, extend the fix to cover that caller, or move the
-  finding to **To confirm** naming the caller's `path:line`.
+  fix. If a caller would lose the behavior, extend the fix to cover that caller, or ask the user,
+  naming the caller's `path:line`.
 - For a behavior-changing **Must fix** where the project expects tests, add a regression test in
   the module's existing style; when practical, watch it fail before applying the fix.
 - Drop a finding, with a one-line reason, when re-reading shows it's wrong, when it sits in code
   the diff doesn't change (pre-existing: worth a ticket, not a fix here), or when a settled
   decision rules it out.
 - A fix that changes a public interface, schema or migration, or reaches files far from the diff,
-  is not applied: move it to **To confirm** with the proposed fix.
+  needs the user's yes: ask with the proposed fix, and apply it only on yes.
 - Run formatters only on in-scope files and files this run touched, never the whole repo, so
   unrelated churn stays out of the user's diff.
 
@@ -197,13 +223,16 @@ scratchpad (or the system temp directory when there is none) with `Write`:
 - Header: repo, branch, scope, base, before, after.
 - Findings in the "Output format" of `${CLAUDE_SKILL_DIR}/../pr-review/review-rules.md`
   (groups, continuous numbering, finding blocks, `<file context>` from `git diff <base> <before>`,
-  the closing `## Checked and clean` line). After each `</comment>`, add a status line:
-  `Status: applied, verified by <test path | trace>`, or
-  `Status: not applied — <question | what failed>`. A **To confirm** block names its kind:
-  `intent`, `settled decision`, `refused: <why>`, or `can't run locally: <why>`.
+  the closing `## Checked and clean` line). A failure scenario shown by a remote check cites the
+  command or query. After each `</comment>`, add a status line:
+  `Status: applied, verified by <test path | trace>`,
+  `Status: applied on the user's answer "<answer>", verified by <test path | trace>`, or
+  `Status: not applied — <what failed>`. A **To confirm** block exists only for an unanswered
+  question and ends in it.
+- `## Asked`: one line per question, `<question> → <answer> → <applied | dropped>`.
 - `## Dropped`: one line per dropped finding, `<claim> · path:line · <reason>`, where the reason
-  is `wrong: …`, `pre-existing`, or `ruled out by <decision>`. Dropped findings get no block in
-  the groups above, so every **To confirm** block still ends in a question.
+  is `wrong: <evidence>`, `pre-existing`, `ruled out by <decision>`, or `user's call: <answer>`.
+  Dropped findings get no block in the groups above.
 - `## Gates`: each gate, its command, and `pass`, `fail` with the error, `pre-existing`,
   `regenerated`, or `not run — <reason>`.
 - `## Tests`: command, counts, duration, and each failure with its status.
@@ -216,8 +245,9 @@ Print to the terminal only:
 <n> fixes applied — `git diff <before> <after>` shows only this run's changes
 1. <claim> — applied, verified by trace (`path:line`)
 2. <claim> — applied, verified by test (`tests/path`)
-To confirm:
-3. <the question> (<intent | settled decision | refused: why | can't run locally: why>)
+3. <claim> — applied on the user's answer, verified by trace (`path:line`)
+Asked: <n> — <question → answer, one line each>
+Unanswered: <only when any — the question>
 Dropped: <n> — <reasons, one line>
 Gates: <name> pass, <name> pre-existing (<one line>), <name> not run (<why>)
 Tests: <passed> passed, <failed> failed, <skipped> skipped in <duration> (<command>)

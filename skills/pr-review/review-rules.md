@@ -149,8 +149,9 @@ has no findings**; never print an empty section. Number findings continuously ac
 - `## Must fix`: verified, and it produces wrong behavior, data loss, or a security hole. Only
   findings you traced or executed yourself belong here. A finding you would not stand behind in
   review belongs elsewhere.
-- `## To confirm`: it turns on intent only the reader knows, or it is a failure you tried to
-  verify and could not. Every finding here must end in a specific question.
+- `## To confirm`: it turns on intent only the reader knows (kind `intent`), or it is a failure
+  you tried to verify and could not (kind `possible error`). Every finding here must end in a
+  specific question.
 - `## Optional`: real but discretionary: simplification, efficiency, coverage, docs. The
   reader's call, and fine to decline. A finding that produces wrong behavior is never
   **Optional**: it is **Must fix** once verified, **To confirm** until then.
@@ -191,6 +192,9 @@ Field rules:
 
 - **category**: kebab-case: `correctness`, `merge`, `standards`, `test-coverage`,
   `simplification`, `efficiency`, `security`, …
+- **kind**: a **To confirm** block adds its kind after the category
+  (`` `app/client.py:18` · correctness · possible error ``), so a reader can tell a failure that
+  may happen from a question about intent.
 - **line**: the line the finding anchors to, in the file as it exists after the change.
 - **file context**: the real hunk from the diff, never hand-typed or reconstructed. Keep it to
   the hunk that contains the line; do not paste the whole diff.

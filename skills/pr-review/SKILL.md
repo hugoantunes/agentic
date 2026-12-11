@@ -152,7 +152,10 @@ At `<repo-relative path>`, line <line>:
 </details>
 `````
 
-The label is exactly `[Must fix]`, `[To confirm]` or `[Optional]`. Keep a blank line after
+The label is exactly `[Must fix]`, `[Possible error]`, `[To confirm]` or `[Optional]`. A
+**To confirm** of kind `possible error` gets `[Possible error]`, so the author can tell a failure
+that may happen from a question about intent; one of kind `intent` gets `[To confirm]`. Keep a
+blank line after
 `<comment>` and before `</comment>` in the visible part: without it GitHub shows the first
 paragraph as raw text, backticks and all. The prompt repeats the
 `<comment>` section word for word and must stand alone: the agent reading it has the checkout,
@@ -168,9 +171,10 @@ in full (still without `<file context>`), since they have no line to sit on; for
 one line each instead (see the rules file). `## Withdrawn` comes last.
 
 ````
-3 findings — 1 must fix, 1 to confirm, 1 optional
+4 findings — 1 must fix, 1 possible error, 1 to confirm, 1 optional
 
 - [Must fix] Guard `None` before `.strip()` — `app/forms.py:42`
+- [Possible error] Does a retry re-send the charge? — `app/billing.py:31`
 - [To confirm] Is the 30s timeout intended? — `app/client.py:18`
 - [Optional] Reuse `slugify` from `utils` — `app/models.py:77`
 ````
@@ -237,7 +241,7 @@ The PR is held when any of these is true for an author other than the user (huma
 |--------------------------------------------------|-----------------------------------------------------------------------------------|
 | Ready, no finding                                | `Ready to approve: <PR url> — no findings.`                                       |
 | Ready, only intent **To confirm** / **Optional** | `Ready to approve: <PR url> — I left <n> comments: <review url>.`                 |
-| A **To confirm** asks about a possible failure   | `Answer first: <PR url> — <n> open questions on possible failures: <review url>.` |
+| A **Possible error** is open                     | `Answer first: <PR url> — <n> possible errors to confirm: <review url>.`          |
 | A **Must fix** found or still standing           | `Not ready: <PR url> — <n> must fix: <review url>.`                               |
 | Held for others' required changes                | `Not ready: <PR url> — open required changes from <login>: <comment links>.`      |
 
