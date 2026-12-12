@@ -24,6 +24,7 @@ import textwrap
 import threading
 import time
 import urllib.parse
+import zlib
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -44,7 +45,10 @@ REFRESH_SECONDS = 5
 INDEX_SECONDS = 10
 MESSAGE_CHARS = 400
 SUMMARY_CHARS = 300
-CARD_EVENTS = 12
+JOB_EVENTS = 1000
+HISTORY_HEAD = 3
+HISTORY_TAIL = 10
+NOTICE_CHARS = 200
 DONE_JOBS = 5
 TODAY_REVIEWS = 20
 SEARCH_ROWS = 2000
@@ -284,8 +288,17 @@ def reviews_since(connection: sqlite3.Connection, since: float) -> list:
 
 def job_events(connection: sqlite3.Connection, job_id: str) -> list:
     return connection.execute(
-        "SELECT * FROM entries WHERE kind = 'event' AND ref = ? ORDER BY at DESC, id DESC LIMIT ?", (job_id, CARD_EVENTS)
+        "SELECT * FROM entries WHERE kind = 'event' AND ref = ? ORDER BY at, id LIMIT ?", (job_id, JOB_EVENTS)
     ).fetchall()
+
+
+def staged_events(events: list) -> list:
+    """Each event, oldest first, with the stage it belongs to; an event that names no stage stays in the one before it."""
+    stage, staged = "queued", []
+    for event in events:
+        stage = next((name for pattern, name in EVENT_STAGES if pattern.search(event["summary"])), stage)
+        staged.append((stage, event))
+    return staged
 
 
 STAGES = (("queued", "Queued"), ("developer", "Develop"), ("documenter", "Document"), ("reviewer", "Review"), ("pr", "PR"), ("ready", "Ready"), ("done", "Done"))
@@ -295,90 +308,109 @@ STAGE_OF_STATE = {
 }
 ROUND_STEPS = (("developer", "Develop"), ("documenter", "Document"), ("reviewer", "Review"))
 ROUND_EVENT = re.compile(r"^PR #\d+: (.*?)(?:; developer round \d+(?:/\d+)?|, after \d+ developer rounds)")
-ICONS = {"done": "✓", "active": "▶", "todo": "", "good": "✓", "warning": "!", "critical": "✕", "idle": "○"}
 NEEDS_TITLES = {"warning": "Needs you", "critical": "Blocked", "good": "Ready to merge"}
+EVENT_STAGES = (
+    (re.compile(r"^(?:the )?developer\b"), "developer"),
+    (re.compile(r"^(?:the )?documenter\b"), "documenter"),
+    (re.compile(r"^(?:the )?reviewer\b|^review report"), "reviewer"),
+    (re.compile(r"^ready to merge|^finished"), "done"),
+    (re.compile(r"^ready:"), "ready"),
+    (re.compile(r"^(?:opened |rebased |cannot rebase )?PR #|^pushed |^replied to |^\d+ (?:review-bot thread|drafted PR repl)"), "pr"),
+    (re.compile(r"^(?:re)?queued|^created |^developing in "), "queued"),
+)
+STAGE_RULE = (
+    '.card[data-filter="{stage}"] .event:not([data-stage="{stage}"]) {{ display: none; }}\n'
+    '.card[data-filter="{stage}"] .step[data-stage="{stage}"] {{ background: var(--page); }}'
+)
 
 STYLE = """
-:root { color-scheme: light dark; --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
-  --hairline: #e7e7e7; --edge: #c2c2c2; --active: #257de0; --good: #0aac23; --warning: #fbb315;
-  --critical: #dc3c3d; --mark: #fff1c2; }
+:root { color-scheme: light dark; --page: #f6f6f5; --surface: #ffffff; --ink: #1b1b1a; --ink-2: #6b6b68;
+  --hairline: #e4e4e1; --edge: #c9c9c5; --active: #2563c9; --good: #1f8a3b; --warning: #b77400;
+  --critical: #c8322f; --mark: #fff1c2; --mono: ui-monospace, SFMono-Regular, Menlo, monospace; }
 @media (prefers-color-scheme: dark) {
-  :root { --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --hairline: #303030;
-    --edge: #474747; --active: #338ced; --mark: #4a3a00; }
+  :root { --page: #111110; --surface: #1a1a19; --ink: #ececea; --ink-2: #9a9a96; --hairline: #2c2c2a;
+    --edge: #454542; --active: #6aa1f5; --good: #4fb86a; --warning: #e0a030; --critical: #ef6a66; --mark: #4a3a00; }
 }
 * { box-sizing: border-box; }
-body { background: var(--page); color: var(--ink); margin: 0; font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-main { max-width: 1040px; margin: 0 auto; padding: 20px 24px 64px; }
-a { color: inherit; }
-header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-bottom: 8px; }
-h1 { font-size: 20px; margin: 0; }
+body { background: var(--page); color: var(--ink); margin: 0; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1000px; margin: 0 auto; padding: 16px 24px 64px; }
+a { color: inherit; text-underline-offset: 2px; }
+button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding-bottom: 12px; border-bottom: 1px solid var(--hairline); }
+h1 { font-size: 15px; font-weight: 600; margin: 0; }
 .muted { color: var(--ink-2); }
-.search { flex: 1; min-width: 240px; display: flex; gap: 8px; }
-.search input { flex: 1; font: inherit; padding: 7px 12px; border: 1px solid var(--edge); border-radius: 8px; background: var(--surface); color: var(--ink); }
-.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 20px; }
-.chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 12px; border: 1px solid var(--hairline); border-radius: 999px; background: var(--surface); }
-.icon { font-weight: 700; display: inline-block; min-width: 1em; text-align: center; }
-.good .icon, .done .icon { color: var(--good); }
-.active .icon { color: var(--active); }
-.warning .icon { color: var(--warning); }
-.critical .icon { color: var(--critical); }
-.idle .icon { color: var(--ink-2); }
-h2 { font-size: 13px; letter-spacing: .04em; text-transform: uppercase; color: var(--ink-2); margin: 28px 0 8px; }
-.card { background: var(--surface); border: 1px solid var(--hairline); border-radius: 10px; padding: 16px 18px; margin: 10px 0; }
-.card h3 { font-size: 16px; margin: 0; }
-.card h3 .id { margin-right: 8px; font-variant-numeric: tabular-nums; }
+.search { flex: 1; min-width: 240px; display: flex; }
+.search input { flex: 1; font: inherit; padding: 5px 10px; border: 1px solid var(--edge); border-radius: 4px; background: var(--surface); color: var(--ink); }
+#updated { font-family: var(--mono); font-size: 12px; }
+#notify { border: 1px solid var(--edge); border-radius: 4px; padding: 3px 10px; background: var(--surface); }
+#notify, .notify-on, .notify-denied { display: none; }
+body[data-notify="default"] #notify, body[data-notify="granted"] .notify-on, body[data-notify="denied"] .notify-denied { display: inline; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 10px 0 2px; }
+.status { display: inline-flex; align-items: center; gap: 6px; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--edge); flex: none; }
+.good > .dot { background: var(--good); }
+.active > .dot { background: var(--active); }
+.warning > .dot { background: var(--warning); }
+.critical > .dot { background: var(--critical); }
+.warning.status, .critical.status { font-weight: 600; }
+.summary { margin: 0 0 16px; }
+h2 { font-size: 12px; font-weight: 600; letter-spacing: .03em; text-transform: uppercase; color: var(--ink-2); margin: 28px 0 8px; }
+.card { background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 16px 18px; margin: 8px 0; }
+.card h3 { font-size: 15px; font-weight: 600; margin: 0; }
+.card h3 .id { font-family: var(--mono); font-size: 13px; margin-right: 10px; color: var(--ink-2); }
 .meta { margin: 2px 0 0; color: var(--ink-2); }
-.stepper { display: flex; list-style: none; margin: 16px 0 12px; padding: 0; }
-.step { flex: 1; position: relative; text-align: center; font-size: 12px; color: var(--ink-2); }
-.step::before { content: ""; position: absolute; top: 12px; left: -50%; right: 50%; height: 2px; background: var(--hairline); }
-.step:first-child::before { display: none; }
-.step.done::before, .step.active::before, .step.warning::before, .step.critical::before { background: var(--good); }
-.dot { position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px;
-  border-radius: 50%; border: 2px solid var(--edge); background: var(--surface); font-size: 12px; font-weight: 700; }
-.step.done .dot { border-color: var(--good); color: var(--good); }
-.step.active .dot { border-color: var(--active); background: var(--active); color: #ffffff; }
-.step.warning .dot { border-color: var(--warning); background: var(--warning); color: #0b0b0b; }
-.step.critical .dot { border-color: var(--critical); background: var(--critical); color: #ffffff; }
-.step .label { display: block; margin-top: 4px; }
-.step.done .label { color: var(--ink); }
-.step.active .label, .step.warning .label, .step.critical .label { color: var(--ink); font-weight: 600; }
-.round { margin: 0 0 12px; padding: 8px 14px; border: 1px dashed var(--edge); border-radius: 8px; font-size: 13px; }
-.round p { margin: 0 0 6px; }
-.minis { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--ink-2); }
-.mini { display: inline-flex; align-items: center; gap: 4px; padding: 1px 10px; border: 1px solid var(--hairline); border-radius: 999px; }
-.mini.active, .mini.warning, .mini.critical { color: var(--ink); font-weight: 600; border-color: var(--edge); }
-.mini.done { color: var(--ink); }
-.step .time { display: block; font-size: 11px; font-variant-numeric: tabular-nums; }
-.entry { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 0; }
-.match { text-decoration: none; }
-.match:hover { text-decoration: underline; }
+.stepper { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; list-style: none; margin: 14px 0 10px; padding: 0; }
+.step { border-top: 3px solid var(--hairline); color: var(--ink-2); font-size: 12px; }
+.step > * { display: block; width: 100%; text-align: left; padding: 5px 2px 4px; }
+.step button:hover .label { text-decoration: underline; }
+.step.done { border-color: var(--good); color: var(--ink); }
+.step.active { border-color: var(--active); color: var(--ink); font-weight: 600; }
+.step.warning { border-color: var(--warning); color: var(--ink); font-weight: 600; }
+.step.critical { border-color: var(--critical); color: var(--ink); font-weight: 600; }
+.step .label, .step .time { display: block; }
+.step .time { font: 11px var(--mono); font-weight: 400; color: var(--ink-2); }
+.tldr { margin: 10px 0 0; padding-left: 12px; border-left: 2px solid var(--edge); max-width: 820px; }
+.tldr p { margin: 2px 0; }
+.tldr strong { display: inline-block; min-width: 2.6em; font-weight: 600; }
+.diagram { margin: 8px 0 2px; overflow-x: auto; white-space: pre-wrap; font: 12px var(--mono); color: var(--ink-2); }
+.diagram svg { max-width: 100%; height: auto; }
+.round { margin: 0 0 10px; }
+.round .path { color: var(--ink-2); }
+.round .path .done { color: var(--ink); }
+.round .path .current { color: var(--ink); font-weight: 600; }
 .now { margin: 4px 0; }
-.waits { margin: 0 0 8px; padding-left: 22px; color: var(--ink-2); }
-.quote { margin: 4px 0 8px; padding: 6px 12px; border-left: 3px solid var(--edge); background: var(--page); border-radius: 0 6px 6px 0; }
-.needs { border: 2px solid var(--warning); border-radius: 10px; background: var(--surface); padding: 12px 16px; margin: 0 0 10px; }
-.needs.critical { border-color: var(--critical); }
-.needs.good { border-color: var(--good); }
-.needs p { margin: 4px 0; }
-code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--page); border: 1px solid var(--hairline); border-radius: 5px; padding: 1px 6px; }
+.waits { margin: 0 0 8px; padding-left: 20px; color: var(--ink-2); }
+.quote { margin: 4px 0 8px; padding: 6px 12px; border-left: 2px solid var(--edge); color: var(--ink-2); }
+.needs { border: 1px solid var(--hairline); border-left: 3px solid var(--warning); border-radius: 6px; background: var(--surface); padding: 10px 16px; margin: 0 0 8px; }
+.needs.critical { border-left-color: var(--critical); }
+.needs.good { border-left-color: var(--good); }
+.needs p { margin: 3px 0; }
+code { font: 12px var(--mono); background: var(--page); border: 1px solid var(--hairline); border-radius: 4px; padding: 1px 6px; }
 code.cmd { cursor: pointer; }
 code.cmd[data-copied]::after { content: "  copied"; color: var(--good); font-family: system-ui, sans-serif; }
-details { margin-top: 8px; }
-summary { cursor: pointer; color: var(--ink-2); }
-.events { list-style: none; margin: 6px 0 0; padding: 0; font-size: 13px; }
-.events li { padding: 2px 0; display: flex; gap: 10px; }
-.events time { color: var(--ink-2); font-variant-numeric: tabular-nums; flex: none; }
-.row { display: flex; gap: 10px; align-items: baseline; padding: 8px 0; border-top: 1px solid var(--hairline); }
+.history { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--hairline); }
+.history-title { margin: 0 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--ink-2); font-weight: 600; }
+.history-title button { text-transform: none; letter-spacing: 0; font-weight: 400; text-decoration: underline; margin-left: 8px; }
+.events { list-style: none; margin: 0; padding: 0; font-size: 12.5px; }
+.events li { padding: 2px 0; display: flex; gap: 12px; align-items: baseline; }
+.events time { color: var(--ink-2); font: 12px var(--mono); flex: none; min-width: 8.5em; }
+.events .gap button { color: var(--ink-2); text-decoration: underline; }
+.card:not([data-filter]) .event.middle, .card:not([data-filter]) .reset, .card[data-filter] .gap { display: none; }
+STAGE_RULES
+.row { display: flex; gap: 12px; align-items: baseline; padding: 7px 0; border-top: 1px solid var(--hairline); }
 .row:first-child { border-top: none; }
-.row time { color: var(--ink-2); font-variant-numeric: tabular-nums; flex: none; min-width: 7em; }
-.kind { flex: none; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-2); border: 1px solid var(--hairline); border-radius: 4px; padding: 0 6px; }
+.row time { color: var(--ink-2); font: 12px var(--mono); flex: none; min-width: 7em; }
+.kind { flex: none; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; color: var(--ink-2); min-width: 4.5em; }
 .group { padding: 12px 0; border-top: 1px solid var(--hairline); }
 .group:first-child { border-top: none; }
 .group p { margin: 0 0 4px; }
-.group .events li { align-items: baseline; }
-.panel { background: var(--surface); border: 1px solid var(--hairline); border-radius: 10px; padding: 4px 18px; }
+.match { text-decoration: none; }
+.match:hover { text-decoration: underline; }
+.entry { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 0; }
+.panel { background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 4px 18px; }
 .empty { color: var(--ink-2); padding: 12px 0; }
-mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 0 2px; }
-.plan { max-width: 860px; }
+mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 2px; }
+.plan { max-width: 860px; font-size: 14px; }
 .plan > :first-child { margin-top: 0; }
 .plan h1 { font-size: 20px; margin: 16px 0 8px; }
 .plan h2 { font-size: 16px; text-transform: none; letter-spacing: 0; color: var(--ink); margin: 22px 0 6px; }
@@ -386,38 +418,86 @@ mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 0 2
 .plan p { margin: 6px 0; }
 .plan ul, .plan ol { margin: 4px 0; padding-left: 24px; }
 .plan li { margin: 3px 0; }
-.plan pre { background: var(--page); border: 1px solid var(--hairline); border-radius: 6px; padding: 8px 12px; overflow-x: auto; }
+.plan pre { background: var(--page); border: 1px solid var(--hairline); border-radius: 4px; padding: 8px 12px; overflow-x: auto; }
 .plan pre code { border: none; padding: 0; background: none; }
 .plan table { border-collapse: collapse; margin: 8px 0; }
 .plan th, .plan td { border: 1px solid var(--hairline); padding: 4px 10px; text-align: left; vertical-align: top; }
-.plan blockquote { margin: 8px 0; padding-left: 12px; border-left: 3px solid var(--edge); color: var(--ink-2); }
-details .plan { margin-top: 8px; padding: 12px 16px; border: 1px solid var(--hairline); border-radius: 8px; }
+.plan blockquote { margin: 8px 0; padding-left: 12px; border-left: 2px solid var(--edge); color: var(--ink-2); }
 article.plan { padding: 24px 32px; }
 """
 
 SCRIPT = """
-const KEY = "hub-board-open";
-const reopen = () => {
-  for (const id of JSON.parse(sessionStorage.getItem(KEY) || "[]")) {
-    const element = document.getElementById(id);
-    if (element) element.open = true;
+const FILTERS = "hub-board-filters";
+const NOTIFIED = "hub-board-notified";
+const stored = (store, key, fallback) => JSON.parse(store.getItem(key) || fallback);
+const restore = () => {
+  for (const [id, stage] of Object.entries(stored(sessionStorage, FILTERS, "{}"))) {
+    const card = document.getElementById(id);
+    if (card) card.dataset.filter = stage;
   }
 };
-reopen();
-document.addEventListener("toggle", () => {
-  const open = [...document.querySelectorAll("details[open]")].map((element) => element.id);
-  sessionStorage.setItem(KEY, JSON.stringify(open));
-}, true);
+const permission = () => ("Notification" in window ? Notification.permission : "unsupported");
+const announce = () => {
+  document.body.dataset.notify = permission();
+  const boxes = [...document.querySelectorAll(".needs[data-need]")];
+  const told = new Set(stored(localStorage, NOTIFIED, "[]"));
+  for (const box of boxes) {
+    if (told.has(box.dataset.need) || permission() !== "granted") continue;
+    const note = new Notification(box.dataset.title, { body: box.dataset.body, tag: box.dataset.need });
+    note.onclick = () => { window.focus(); location.hash = box.dataset.job; };
+    told.add(box.dataset.need);
+  }
+  const open = new Set(boxes.map((box) => box.dataset.need));
+  localStorage.setItem(NOTIFIED, JSON.stringify([...told].filter((need) => open.has(need))));
+};
+let mermaid = null;
+const draw = async () => {
+  const boxes = [...document.querySelectorAll(".diagram[data-source]")].filter((box) => !box.firstChild);
+  if (!boxes.length) return;
+  try {
+    if (!mermaid) {
+      mermaid = (await import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs")).default;
+      const theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "neutral";
+      mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme });
+    }
+  } catch (error) {
+    boxes.forEach((box) => { box.textContent = box.dataset.source; });
+    return;
+  }
+  for (const [index, box] of boxes.entries()) {
+    try {
+      box.innerHTML = (await mermaid.render(`diagram-${Date.now()}-${index}`, box.dataset.source)).svg;
+    } catch (error) {
+      box.textContent = box.dataset.source;
+    }
+  }
+};
+restore();
+announce();
+draw();
 document.addEventListener("click", (event) => {
   const command = event.target.closest("code.cmd");
   if (command) navigator.clipboard.writeText(command.textContent).then(() => { command.dataset.copied = "1"; });
+  if (event.target.closest("#notify")) Notification.requestPermission().then(announce);
+  const show = event.target.closest("button[data-show]");
+  if (!show) return;
+  const card = show.closest(".card");
+  const filters = stored(sessionStorage, FILTERS, "{}");
+  if (!show.dataset.show || card.dataset.filter === show.dataset.show) {
+    delete card.dataset.filter;
+    delete filters[card.id];
+  } else {
+    card.dataset.filter = show.dataset.show;
+    filters[card.id] = show.dataset.show;
+  }
+  sessionStorage.setItem(FILTERS, JSON.stringify(filters));
 });
 const content = (main) => {
   const copy = main.cloneNode(true);
   copy.querySelector("#updated")?.remove();
   copy.querySelectorAll("[data-copied]").forEach((element) => element.removeAttribute("data-copied"));
-  copy.querySelectorAll("details").forEach((element) => element.removeAttribute("open"));
-  return copy.innerHTML;
+  copy.querySelectorAll("[data-filter]").forEach((element) => element.removeAttribute("data-filter"));
+  copy.querySelectorAll(".diagram").forEach((element) => element.replaceChildren());  return copy.innerHTML;
 };
 async function refresh() {
   if (document.activeElement?.tagName === "INPUT" || !getSelection().isCollapsed) return;
@@ -429,17 +509,20 @@ async function refresh() {
     const fresh = next.querySelector("main");
     if (content(main) !== content(fresh)) {
       main.innerHTML = fresh.innerHTML;
-      reopen();
+      restore();
+      draw();
     } else if (stamp && next.getElementById("updated")) {
       stamp.textContent = next.getElementById("updated").textContent;
     }
     document.title = next.title;
+    announce();
   } catch (error) {
     if (stamp) stamp.textContent = "board unreachable, trying again";
   }
 }
 if (!new URLSearchParams(location.search).get("q")) setInterval(refresh, REFRESH_MS);
 """
+STYLE = STYLE.replace("STAGE_RULES", "\n".join(STAGE_RULE.format(stage=key) for key, _ in STAGES))
 
 
 def escape(text) -> str:
@@ -587,17 +670,6 @@ def report_link(job: dict) -> str:
     return f'<a href="/report/{urllib.parse.quote(job["id"], safe="")}" target="_blank">review report</a>'
 
 
-def ago(epoch: float) -> str:
-    seconds = max(0.0, time.time() - epoch)
-    if seconds < 60:
-        return "just now"
-    if seconds < 3600:
-        return f"{int(seconds // 60)} min ago"
-    if seconds < 86400:
-        return f"{int(seconds // 3600)} h ago"
-    return datetime.fromtimestamp(epoch).strftime("%b %d")
-
-
 def stamp(epoch: float) -> str:
     moment = datetime.fromtimestamp(epoch)
     return moment.strftime("%H:%M") if moment.date() == datetime.now().date() else moment.strftime("%b %d %H:%M")
@@ -608,7 +680,7 @@ def command(text: str) -> str:
 
 
 def chip(kind: str, text: str) -> str:
-    return f'<span class="chip {kind}"><span class="icon">{ICONS[kind]}</span>{escape(text)}</span>'
+    return f'<span class="status {kind}"><span class="dot"></span>{escape(text)}</span>'
 
 
 def job_stage(job: dict) -> str:
@@ -633,9 +705,14 @@ def job_needs(job: dict) -> Optional[tuple]:
 def needs_box(job: dict, needs: tuple) -> str:
     kind, text, typed = needs
     how = "Pick your answer from the menu in the control session, or type" if kind == "warning" and job["hold"] else "Type"
+    anchor = f"job-{job['id']}"
+    notice = (
+        f'data-need="{escape(job["id"])}:{kind}:{zlib.crc32(text.encode())}" data-job="{escape(anchor)}" '
+        f'data-title="{escape(NEEDS_TITLES[kind])}: {escape(job["id"])}" data-body="{escape(hub.one_line(text, NOTICE_CHARS))}"'
+    )
     return (
-        f'<div class="needs {kind}"><p><span class="icon">{ICONS[kind]}</span> <strong>{NEEDS_TITLES[kind]}</strong>'
-        f' · <a href="#job-{escape(job["id"])}">{escape(job["id"])}</a></p><p>{escape(text)}</p>'
+        f'<div class="needs {kind}" {notice}><p><strong>{NEEDS_TITLES[kind]}</strong>'
+        f' · <a href="#{escape(anchor)}">{escape(job["id"])}</a></p><p>{escape(text)}</p>'
         f'<p class="muted">{how} {command(typed)} in the control session.</p></div>'
     )
 
@@ -695,9 +772,9 @@ def job_round(job: dict) -> Optional[tuple]:
     if stage not in dict(ROUND_STEPS):
         return None
     if job["pr"]:
-        return "pr", f"PR round {job['rounds']['pr']}"
+        return "pr", f"Fixing PR feedback, round {job['rounds']['pr']}"
     if job["rounds"]["review"] and stage != "reviewer":
-        return "reviewer", f"Review round {job['rounds']['review']}"
+        return "reviewer", f"Fixing review findings, round {job['rounds']['review']}"
     return None
 
 
@@ -705,7 +782,7 @@ def round_reason(job: dict, anchor: str, events: list) -> str:
     """Why the round started: the PR problem the hub sent to the developer, from the job's events."""
     if anchor == "reviewer":
         return "the reviewer asked for fixes"
-    found = (ROUND_EVENT.match(event["summary"]) for event in events)
+    found = (ROUND_EVENT.match(event["summary"]) for event in reversed(events))
     return next((match[1] for match in found if match), "feedback on the PR")
 
 
@@ -719,18 +796,18 @@ def round_track(job: dict, needs: Optional[tuple], events: list) -> str:
     position = [key for key, _ in steps].index(job_stage(job)) if (anchor, job_stage(job)) != ("reviewer", "reviewer") else 0
     if job["next_run"] and job["next_run"]["role"] == hub.PUBLISH:
         position = len(steps) - 1
-    parts = []
-    for index, (_, name) in enumerate(steps):
-        kind = "done" if index < position else "todo" if index > position else (needs[0] if needs and needs[0] != "good" else "active")
-        parts.append(f'<span class="mini {kind}"><span class="icon">{ICONS[kind]}</span>{name}</span>')
+    kinds = ("done" if index < position else "todo" if index > position else "current" for index in range(len(steps)))
+    path = " › ".join(f'<span class="{kind}">{name}</span>' for kind, (_, name) in zip(kinds, steps))
     reason = escape(round_reason(job, anchor, events))
-    return f'<div class="round"><p><strong>{label}</strong> · {reason}</p><div class="minis">{"<span>→</span>".join(parts)}</div></div>'
+    return f'<p class="round"><strong>{label}</strong> · {reason} · <span class="path">{path}</span></p>'
 
 
-def stepper(job: dict, needs: Optional[tuple]) -> str:
+def stepper(job: dict, needs: Optional[tuple], events: list) -> str:
+    """The job's stages as a row; a stage with events is a button that filters the history to that stage."""
     current_round = job_round(job)
     current = [key for key, _ in STAGES].index(current_round[0] if current_round else job_stage(job))
     seconds = role_seconds(job)
+    with_events = {stage for stage, _ in staged_events(events)}
     steps = []
     for index, (key, label) in enumerate(STAGES):
         if job["state"] == hub.DONE or index < current:
@@ -742,7 +819,9 @@ def stepper(job: dict, needs: Optional[tuple]) -> str:
         else:
             kind = "active"
         took = f'<span class="time">{hub.minutes(seconds[key])}</span>' if key in seconds else ""
-        steps.append(f'<li class="step {kind}"><span class="dot">{ICONS[kind]}</span><span class="label">{label}</span>{took}</li>')
+        inner = f'<span class="label">{label}</span>{took}'
+        body = f'<button type="button" data-show="{key}" title="Show the events of this step">{inner}</button>' if key in with_events else f"<span>{inner}</span>"
+        steps.append(f'<li class="step {kind}" data-stage="{key}">{body}</li>')
     return f'<ol class="stepper">{"".join(steps)}</ol>'
 
 
@@ -752,8 +831,8 @@ def job_meta(job: dict) -> str:
         parts.append(report_link(job))
     if job["pr"]:
         parts.append(f'<a href="{escape(job["pr"]["url"])}">PR #{job["pr"]["number"]}</a>')
-    parts.append(f"queued {ago(job['created'])}")
-    parts += [f"{name} round {job['rounds'][key]}" for key, name in (("review", "review"), ("pr", "PR")) if job["rounds"][key]]
+    parts.append(f"started {stamp(job['created'])}")
+    parts += [counted(job["rounds"][key], f"{name} fix round") for key, name in (("review", "review"), ("pr", "PR")) if job["rounds"][key]]
     if job["paused"]:
         parts.append(f"paused: {command('go ' + job['id'])} resumes")
     return f'<p class="meta">{" · ".join(parts)}</p>'
@@ -763,7 +842,7 @@ def job_activity(job: dict) -> str:
     spoke = job["spoke"]
     if spoke:
         message = hub.latest_progress(spoke["session_id"], MESSAGE_CHARS)
-        line = f'<p class="now active"><span class="icon">▶</span> The <strong>{escape(spoke["role"])}</strong> has been working for {hub.minutes(hub.now() - spoke["started"])}</p>'
+        line = f'<p class="now">The <strong>{escape(spoke["role"])}</strong> has been working for {hub.minutes(hub.now() - spoke["started"])}</p>'
         return line + (f'<p class="quote">{escape(message)}</p>' if message else "")
     if job["next_run"]:
         return f'<p class="now muted">Next: the {escape(job["next_run"]["role"])}, once the checkout is free.</p>'
@@ -785,26 +864,39 @@ def pr_activity(job: dict) -> str:
     return f'<p class="now muted">{lead}{waiting}{note}'
 
 
-def job_history(job: dict, events: list) -> str:
+def job_history(events: list) -> str:
+    """The job's events, oldest first: the first HISTORY_HEAD and the last HISTORY_TAIL show, the rest on request.
+
+    Each event carries its stage, so the page can show one step's events when that step is clicked.
+    """
     if not events:
         return ""
-    items = "".join(f"<li><time>{stamp(event['at'])}</time><span>{escape(event['summary'])}</span></li>" for event in events)
-    return f'<details id="history-{escape(job["id"])}"><summary>History · last {len(events)} events</summary><ol class="events">{items}</ol></details>'
+    hidden = range(HISTORY_HEAD, len(events) - HISTORY_TAIL)
+    items = []
+    for index, (stage, event) in enumerate(staged_events(events)):
+        if hidden and index == hidden.start:
+            items.append(f'<li class="gap"><button type="button" data-show="all">… {counted(len(hidden), "more event")}: show all</button></li>')
+        fold = " middle" if index in hidden else ""
+        items.append(f'<li class="event{fold}" data-stage="{stage}"><time>{stamp(event["at"])}</time><span>{escape(event["summary"])}</span></li>')
+    reset = '<button type="button" class="reset" data-show="">back to the first and last events</button>'
+    return f'<div class="history"><p class="history-title">History{reset}</p><ol class="events">{"".join(items)}</ol></div>'
 
 
-def job_plan(job: dict) -> str:
-    text = plan_text(job)
-    if not text.strip():
+def job_tldr(job: dict) -> str:
+    """Why the change exists and what it does, as the documenter wrote it; the page script draws the diagram."""
+    tldr = job.get("tldr")
+    if not tldr:
         return ""
-    return f'<details id="plan-{escape(job["id"])}"><summary>Plan</summary><div class="plan">{markdown_html(text)}</div></details>'
+    diagram = f'<div class="diagram" data-source="{escape(tldr["diagram"])}"></div>' if tldr["diagram"] else ""
+    return f'<div class="tldr"><p><strong>Why</strong> {escape(tldr["motivation"])}</p><p><strong>Fix</strong> {escape(tldr["fix"])}</p>{diagram}</div>'
 
 
 def job_card(job: dict, events: list) -> str:
     needs = job_needs(job)
     title = f'<h3><span class="id">{escape(job["id"])}</span>{escape(job["title"])}</h3>'
     return (
-        f'<section class="card" id="job-{escape(job["id"])}">{title}{job_meta(job)}{stepper(job, needs)}{round_track(job, needs, events)}'
-        f"{job_activity(job)}{job_plan(job)}{job_history(job, events)}</section>"
+        f'<section class="card" id="job-{escape(job["id"])}">{title}{job_meta(job)}{job_tldr(job)}{stepper(job, needs, events)}'
+        f"{round_track(job, needs, events)}{job_activity(job)}{job_history(events)}</section>"
     )
 
 
@@ -812,7 +904,7 @@ def summary_line(jobs: list) -> str:
     running = sum(1 for job in jobs if job["spoke"])
     waiting = sum(1 for needs in map(job_needs, jobs) if needs and needs[0] != "good")
     on_github = sum(1 for job in jobs if job["state"] in hub.ON_GITHUB)
-    return f'<p class="muted">{len(jobs)} open · {running} working · {waiting} need you · {on_github} on GitHub</p>'
+    return f'<p class="muted summary">{len(jobs)} open · {running} working · {waiting} need you · {on_github} on GitHub</p>'
 
 
 def jobs_section(connection: sqlite3.Connection, jobs: list) -> str:
@@ -849,11 +941,11 @@ def merged_section(state: dict) -> str:
     if not done:
         return ""
     rows = "".join(
-        f'<div class="row done"><span class="icon">✓</span><span>{escape(job["id"])} · {escape(job["title"])}'
+        f'<div class="row"><div>{escape(job["id"])} · {escape(job["title"])}'
         + f' · <a href="{plan_url(job)}" target="_blank">plan</a>'
         + (f" · {report_link(job)}" if report_path(job) else "")
         + (f' · <a href="{escape(job["pr"]["url"])}">PR #{job["pr"]["number"]}</a>' if job["pr"] else "")
-        + "</span></div>"
+        + f"{job_tldr(job)}</div></div>"
         for job in done[:DONE_JOBS]
     )
     return f'<h2>Merged or closed</h2><div class="panel">{rows}</div>'
@@ -940,7 +1032,11 @@ def page(connection: sqlite3.Connection, query: str) -> str:
         f'<form class="search" action="/" method="get"><input type="search" name="q" value="{escape(query)}" '
         'placeholder="Search jobs, events, agent sessions and reviews: ABC-551, a PR URL, a word"></form>'
     )
-    header = f'<header><h1>Agent hub</h1>{search_box}<span class="muted" id="updated">updated {datetime.now():%H:%M:%S}</span></header>'
+    notify = (
+        '<button type="button" id="notify">Notify me in the browser</button><span class="muted notify-on">notifications on</span>'
+        '<span class="muted notify-denied">notifications blocked in the browser settings</span>'
+    )
+    header = f'<header><h1>Agent hub</h1>{search_box}{notify}<span class="muted" id="updated">updated {datetime.now():%H:%M:%S}</span></header>'
     needing = sum(1 for job in jobs if job_needs(job))
     title = f"({needing}) Agent hub" if needing else "Agent hub"
     return document(title, f"{header}{header_chips(state)}{summary_line(jobs)}{body}", reload_script())
@@ -953,7 +1049,7 @@ def reload_script() -> str:
 def error_page(error: Exception) -> str:
     """A page for a render that raised; it carries the reload script, so the board comes back by itself."""
     box = (
-        f'<div class="needs critical"><p><span class="icon">{ICONS["critical"]}</span> <strong>The board could not render</strong></p>'
+        '<div class="needs critical"><p><strong>The board could not render</strong></p>'
         f'<p>{escape(hub.describe(error))}</p><p class="muted">It tries again every {REFRESH_SECONDS} s.</p></div>'
     )
     return document("Agent hub", f"<header><h1>Agent hub</h1></header>{box}", reload_script())

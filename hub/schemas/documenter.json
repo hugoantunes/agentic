@@ -26,7 +26,12 @@
     "blocked_on": {"type": "string"},
     "files": {"type": "array", "items": {"type": "string"}},
     "commits": {"type": "array", "items": {"type": "string"}},
-    "adrs_read": {"type": "array", "items": {"type": "string"}}
+    "adrs_read": {"type": "array", "items": {"type": "string"}},
+    "tldr": {
+      "type": "object",
+      "properties": {"motivation": {"type": "string"}, "fix": {"type": "string"}, "diagram": {"type": "string"}},
+      "required": ["motivation", "fix", "diagram"]
+    }
   },
-  "required": ["status", "summary", "questions", "blocked_on", "files", "commits", "adrs_read"]
+  "required": ["status", "summary", "questions", "blocked_on", "files", "commits", "adrs_read", "tldr"]
 }

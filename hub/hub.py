@@ -63,6 +63,8 @@ PID_PATH = HUB_HOME / "hub.pid"
 WATCH_OFFSET_PATH = HUB_HOME / "watch.offset"
 RUNS_DIR = HUB_HOME / "runs"
 SCHEMAS_DIR = HUB_HOME / "schemas"
+TLDR_PARTS = ("motivation", "fix", "diagram")
+MERMAID_FENCE = re.compile(r"^\s*```(?:mermaid)?[ \t]*\n?|\n?```\s*$")
 DOCUMENTER_PROMPT = HUB_HOME / "prompts" / "documenter.md"
 REVIEW_WATCH_PID = Path.home() / ".claude/review-watch/poll.pid"
 CLAUDE = os.environ.get("HUB_CLAUDE") or str(Path.home() / ".local" / "bin" / "claude")
@@ -643,7 +645,25 @@ def note_reviewed(job: dict) -> None:
     job["reviewed_sha"] = git_out(job["repo_path"], "rev-parse", "HEAD")
 
 
+def keep_tldr(job: dict, tldr: dict) -> None:
+    """Keep the documenter's TL;DR of the change; one without a motivation and a fix leaves the last kept."""
+    kept = {part: str(tldr.get(part) or "").strip() for part in TLDR_PARTS}
+    kept["diagram"] = MERMAID_FENCE.sub("", kept["diagram"]).strip()
+    if kept["motivation"] and kept["fix"]:
+        job["tldr"] = kept
+
+
+def tldr_lines(tldr: dict) -> list:
+    """The TL;DR as the head of the PR body; GitHub draws the `mermaid` block."""
+    lines = ["## TL;DR", "", f"**Why:** {tldr['motivation']}", "", f"**Fix:** {tldr['fix']}", ""]
+    if tldr["diagram"]:
+        lines += ["```mermaid", tldr["diagram"], "```", ""]
+    return lines + ["## Changes", ""]
+
+
 def on_done(state: dict, job: dict, role: str, result: dict) -> None:
+    if result.get("tldr"):
+        keep_tldr(job, result["tldr"])
     if result.get("replies"):
         keep_replies(job, result["replies"])
     if result.get("report"):
@@ -920,11 +940,15 @@ def pr_bullets(job: dict) -> list:
     return [line.rstrip() for commit in commits for line in (commit.get("messageBody") or "").splitlines() if line.startswith("- ")]
 
 
-def write_body(job: dict, bullets: list) -> Path:
-    """The PR and squash body: the commits' `- ` bullets, or the title's subject when there are none."""
+def write_body(job: dict, bullets: list, tldr: Optional[dict] = None) -> Path:
+    """The PR and squash body: the commits' `- ` bullets, or the title's subject when there are none.
+
+    The PR body starts with the job's TL;DR when it has one; the squash body never does.
+    """
     path = run_dir(job) / "pr-body.md"
     subject = job["title"].split(": ", 1)[1]
-    path.write_text("\n".join(bullets or [f"- {subject}"]) + "\n")
+    head = tldr_lines(tldr) if tldr else []
+    path.write_text("\n".join(head + (bullets or [f"- {subject}"])) + "\n")
     return path
 
 
@@ -956,7 +980,7 @@ def publish(state: dict, job: dict) -> None:
     if error:
         wait_on_you(job, f"the push failed: {error}", step)
         return
-    body = write_body(job, branch_bullets(repo, base))
+    body = write_body(job, branch_bullets(repo, base), job.get("tldr"))
     if job["pr"] is None:
         error = open_pr(job, body)
         if error:

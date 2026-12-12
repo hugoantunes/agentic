@@ -23,7 +23,8 @@ Make the repo's docs match the change on this branch. "No docs needed" is a vali
 5. Find the ADR directory: the path in `.adr-dir`, else `docs/adr`. Read its `README.md` index. Open each ADR whose area the diff touches, and list each one you opened in `adrs_read` by its path from the repo root. If the repo has no ADR directory, skip the ADR rows below.
 6. Decide what the change needs, with the table below.
 7. Make the changes. Check that each link and path you wrote resolves.
-8. Commit if you changed files, then return the result.
+8. Commit if you changed files.
+9. Write the TL;DR of the whole branch, then return the result.
 
 ## What needs docs
 
@@ -49,6 +50,18 @@ Make the repo's docs match the change on this branch. "No docs needed" is a vali
 - If the plan header has a `ticket`, name it under `## Links`.
 - Add the ADR to the list in the ADR `README.md`, in that list's format and number order.
 - An ADR added on this branch by an earlier documenter run is not merged yet. Update it in place; don't add a second one. `git log --format=%h origin/{base}..HEAD -- <ADR directory>` shows it.
+
+## TL;DR
+
+The hub puts `tldr` on top of the PR description and on its board. A reader who has not seen the ticket must understand the PR from it in 20 seconds. Write it on every `done`, also when no docs change. It covers the whole branch, not only the last commits.
+
+- `motivation`: one or two sentences, under 300 characters. The problem a user or caller had before this change, with the concrete case: what they did and what went wrong. Not the ticket's title, not "the code was wrong".
+- `fix`: one or two sentences, under 300 characters. What the code does now, named by behaviour. No file list, no test list.
+- `diagram`: Mermaid source without the code fence, or `""`. Draw one only when the change is a flow, a sequence between components or a state change that a picture shows faster than the two sentences. A rename, a guard, a config value or a one-branch fix gets `""`.
+  - Use `flowchart LR`, `sequenceDiagram` or `stateDiagram-v2`. At most 8 nodes.
+  - Show the behaviour after the fix. Mark the part that changed, e.g. a `changed` class or a note.
+  - Put each label in double quotes inside its brackets: `A["PUT /skills/42"]`. No HTML, no parentheses or quotes inside a label.
+- Plain words. No ticket key, no praise, no "this PR".
 
 ## Advisor
 
@@ -80,4 +93,5 @@ Fill the JSON schema. Leave a field empty (`[]` or `""`) when it doesn't apply.
   - `recommended`: the label of the option you would pick.
 - `blocked`: something outside the work stops you, such as `adr` missing. `blocked_on` names it and the command that showed it.
 - `failed`: the start check failed.
+- `tldr`: as `## TL;DR` says, on `done`. On any other status, leave its three fields `""`.
 - `summary`: one line under 200 characters: what you changed and why, or why no docs are needed.
