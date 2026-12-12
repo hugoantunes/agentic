@@ -7,6 +7,7 @@ gh.json. Run: /usr/bin/python3 -I ~/.claude/hub/test_hub.py
 """
 
 import contextlib
+import http.client
 import importlib.util
 import io
 import json
@@ -15,6 +16,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -977,14 +979,18 @@ class BoardTest(HubTest):
         self.watch_environment.stop()
         super().tearDown()
 
-    def page(self, query: str = "") -> str:
+    def page(self, query: str = "", **selected) -> str:
         self.board.index_all(self.history)
-        return self.board.page(self.history, query)
+        return self.board.page(self.history, self.board.View(query=query, **selected))
 
     def step(self, page: str, label: str) -> tuple:
-        """The (state, time shown) of the step with this label on the first job card."""
-        pattern = rf'<li class="step (\w+)" data-stage="\w+">(?:<button[^>]*>|<span>)<span class="label">{label}</span>(?:<span class="time">([^<]*)</span>)?'
+        """The (state, time shown) of the lifecycle step with this label in the detail pane."""
+        pattern = rf'<li class="step ([\w ]+)" data-stage="\w+">(?:<a[^>]*>|<span>)<span class="node"><span>.</span></span><span class="label">{label}</span><span class="time">([^<]*)</span>'
         return re.search(pattern, page).groups()
+
+    def body(self, page: str) -> str:
+        """The page without its stylesheet and script."""
+        return page.split("<script>")[0].split("</style>")[1]
 
     def write_review(self, number: int, text: str):
         folder = self.board.REVIEW_SESSIONS
@@ -1000,17 +1006,27 @@ class BoardTest(HubTest):
     def test_a_queued_job_shows_its_stages_history_and_plan_without_costs(self):
         self.enqueue()
         page = self.page()
-        self.assertEqual((self.step(page, "Queued"), self.step(page, "Develop")), (("active", None), ("todo", None)))
-        self.assertIn('<button type="button" data-show="queued" title="Show the events of this step"><span class="label">Queued</span></button>', page)
-        self.assertIn('data-stage="developer"><span><span class="label">Develop</span></span></li>', page)
-        self.assertIn("hub stopped", page)
-        self.assertRegex(page, r'<li class="event" data-stage="queued"><time>\d\d:\d\d</time><span>queued: fix/ABC-400: hide archived projects in the list')
-        self.assertRegex(page, r"· started \d\d:\d\d</p>")
-        self.assertNotIn("$", page.split("<script>")[0].split("</style>")[1])
+        self.assertEqual((self.step(page, "Queued"), self.step(page, "Develop")), (("current idle", ""), ("todo", "")))
+        self.assertIn('data-stage="queued"><a data-nav href="/?job=ABC-400&amp;tab=events&amp;stage=queued">', page)
+        self.assertIn('data-stage="developer"><span><span class="node">', page)
+        self.assertIn("Hub stopped", page)
+        self.assertIn('<section class="group group-queued"><h3>Queued or waiting · 1</h3><a data-nav href="/?job=ABC-400" id="row-ABC-400" class="job selected current" aria-current="true">', page)
+        self.assertIn('<b>1</b>Open', page)
+        events = self.page(job="ABC-400", tab="events")
+        self.assertRegex(
+            events,
+            r'<li class="notice" data-stage="queued"><span class="dot" title="notice"></span><time>\d\d:\d\d</time>'
+            r'<span class="text">queued: fix/ABC-400: hide archived projects in the list',
+        )
+        self.assertRegex(page, r'<p class="meta">started \d\d:\d\d · branch <code>')
+        self.assertNotIn("$", self.body(page))
         self.assertNotIn("location.reload", page)
-        self.assertRegex(page, r'<span class="muted" id="updated">updated \d\d:\d\d:\d\d</span>')
+        self.assertRegex(page, r'<span class="extra" id="updated">updated \d\d:\d\d:\d\d</span>')
         self.assertNotIn("<details", page)
+        self.assertNotIn("<form class=\"handoff\"", page)
         self.assertIn('<a href="/plan/ABC-400" target="_blank">plan</a>', page)
+        self.assertIn("<li>keep the endpoint</li>", self.page(job="ABC-400", tab="plan"))
+        self.assertNotIn("status: approved", self.page(job="ABC-400", tab="plan"))
         plan = self.board.BoardHandler.render(self.board.urllib.parse.urlsplit("/plan/ABC-400"))
         self.assertIn("<li>keep the endpoint</li>", plan)
         self.assertNotIn("status: approved", plan)
@@ -1024,14 +1040,16 @@ class BoardTest(HubTest):
         self.tick(2)
         page = self.page()
         self.assertIn("<title>(1) Agent hub</title>", page)
-        self.assertEqual((self.step(page, "Queued"), self.step(page, "Develop")), (("done", None), ("warning", "0 min")))
-        self.assertRegex(page, r'<div class="needs warning" data-need="ABC-400:warning:\d+" data-job="job-ABC-400" data-title="Needs you: ABC-400" data-body="1. Keep the old endpoint\?">')
-        self.assertRegex(page, r'<li class="event" data-stage="developer"><time>\d\d:\d\d</time><span>the developer asks: 1. Keep the old endpoint\?')
+        self.assertEqual((self.step(page, "Queued"), self.step(page, "Develop")), (("done", ""), ("current attention", "0 min")))
+        self.assertRegex(page, r'<span data-need="ABC-400:attention:\d+" data-href="/\?job=ABC-400" data-title="Needs you: ABC-400" data-body="1. Keep the old endpoint\?"></span>')
+        self.assertRegex(self.page(job="ABC-400", tab="events"), r'<span class="text">the developer asks: 1. Keep the old endpoint\?')
         self.assertIn('<button type="button" id="notify">Notify me in the browser</button>', page)
-        self.assertIn("new Notification(box.dataset.title", page)
-        self.assertIn("<strong>Needs you</strong>", page)
-        self.assertIn("<p>1. Keep the old endpoint?</p>", page)
-        self.assertIn('<code class="cmd" title="Click to copy">decide ABC-400 &lt;answer&gt;</code>', page)
+        self.assertIn("new Notification(need.dataset.title", page)
+        self.assertIn('<section class="group group-needs"><h3>Needs you · 1</h3>', page)
+        self.assertIn('<b>1</b>Needs you', page)
+        self.assertIn('<p class="lead attention"><span class="dot"></span><span>Decision required</span></p>', page)
+        self.assertIn('<p class="question">1. Keep the old endpoint?</p>', page)
+        self.assertIn('<code class="cmd" tabindex="0" title="Click to copy">decide ABC-400 &lt;answer&gt;</code>', page)
 
     def test_a_question_kept_as_an_object_by_an_older_hub_still_renders(self):
         self.script(developer=[{"result": {"status": "needs_decision", "questions": ["1. Keep it?"]}}])
@@ -1043,20 +1061,86 @@ class BoardTest(HubTest):
         self.assertIn("question 1: Keep the endpoint?", self.hub.status_text(self.hub.load_state()))
         self.assertEqual(self.hub.load_state()["jobs"]["ABC-400"]["hold"]["asks"], [question])
         self.assertNotIn("could not render", page)
-        self.assertIn("<p>1. Keep the endpoint? Evidence: app.py:1 calls it Options: (Keep) no change Recommended: Keep</p>", page)
+        self.assertIn(
+            '<p class="question">1. Keep the endpoint?</p><p class="small">Evidence: app.py:1 calls it</p>'
+            '<div class="option"><div><span class="tag">Recommended</span><strong>Keep</strong><span class="small">no change</span></div>'
+            '<code class="cmd" tabindex="0" title="Click to copy">decide ABC-400 Keep</code></div>',
+            page,
+        )
+
+    def test_several_questions_copy_one_numbered_answer_and_unsafe_text_stays_text(self):
+        self.script(developer=[{"result": {"status": "needs_decision", "questions": ["1. Keep it?"]}}])
+        self.enqueue()
+        self.tick(2)
+        first = {"question": "Keep <b>it</b>?", "options": [{"label": "Drop", "effect": "gone"}, {"label": '"><script>x</script>', "effect": "kept"}], "recommended": '"><script>x</script>'}
+        second = {"question": "Rename it?", "options": [{"label": "Yes", "effect": "new name"}]}
+        self.control(lambda state: self.hub.find_job(state, "ABC-400")["hold"].update(questions=[first, second]))
+        page = self.body(self.page())
+        self.assertIn('<p class="question">1. Keep &lt;b&gt;it&lt;/b&gt;?</p>', page)
+        self.assertIn('<span class="tag">Recommended</span><strong>&quot;&gt;&lt;script&gt;x&lt;/script&gt;</strong>', page)
+        self.assertLess(page.index("&lt;script&gt;x"), page.index("<strong>Drop</strong>"))
+        self.assertNotIn("<script>x", page)
+        self.assertEqual(page.count('title="Click to copy">decide ABC-400'), 1)
+        self.assertIn("decide ABC-400 1: &lt;answer&gt;; 2: &lt;answer&gt;</code>", page)
+        self.assertIn('<span class="why" title="2 questions">2 questions</span>', page)
+
+    def test_a_block_that_clears_itself_does_not_ask_for_the_user(self):
+        self.enqueue()
+        hold = {"kind": "blocked", "on": "usage_limit", "detail": "the limit resets at 3pm", "since": time.time(), "resume_at": time.time() + 3600}
+        self.control(lambda state: self.hub.find_job(state, "ABC-400").update(hold=dict(hold)))
+        page = self.page()
+        self.assertIn("<title>Agent hub</title>", page)
+        self.assertIn('<b>0</b>Needs you', page)
+        self.assertIn("<h3>Queued or waiting · 1</h3>", page)
+        self.assertIn("<span>Blocked: usage limit</span>", page)
+        self.assertIn("then it resumes.</p>", page)
+        self.assertNotIn("go ABC-400", self.body(page))
+        self.control(lambda state: self.hub.find_job(state, "ABC-400").update(hold=dict(hold, on="other")))
+        page = self.page()
+        self.assertIn("<title>(1) Agent hub</title>", page)
+        self.assertIn("<h3>Needs you · 1</h3>", page)
+        self.assertIn('Fix it, then type <code class="cmd" tabindex="0" title="Click to copy">go ABC-400</code>', page)
+
+    def test_a_job_waiting_on_the_user_shows_the_commands_that_move_it(self):
+        self.enqueue()
+        self.control(lambda state: self.hub.wait_on_you(self.hub.find_job(state, "ABC-400"), "the developer failed: boom", ("developing", None)))
+        page = self.page()
+        self.assertIn('<p class="lead error"><span class="dot"></span><span>Intervention required</span></p><p>the developer failed: boom</p>', page)
+        self.assertIn('go ABC-400</code> continues; <code class="cmd" tabindex="0" title="Click to copy">requeue ABC-400</code> starts over', page)
+        self.assertRegex(page, r'data-need="ABC-400:error:\d+" data-href="/\?job=ABC-400" data-title="Intervention required: ABC-400"')
+        self.assertEqual(self.step(page, "Queued"), ("current error", ""))
+
+    def test_the_url_selects_the_job_the_tab_and_the_list(self):
+        view = self.board.view_of("job=ABC-1&tab=nope&list=nope&stage=pr&view=nope&q=+a+b+")
+        self.assertEqual(view, self.board.View(job="ABC-1", stage="pr", query="a b"))
+        self.assertEqual(self.board.href(view, tab="runs", stage="", query=""), "/?job=ABC-1&amp;tab=runs")
+        self.assertEqual(self.board.href(self.board.View()), "/")
+        self.assertIn("No open jobs.", self.page())
+        self.enqueue()
+        page = self.page(job="ABC-999")
+        self.assertIn('<p class="note">ABC-999 is not on the board: showing ABC-400 instead.</p>', page)
+        self.assertIn('<div class="shell" data-pane="detail">', page)
+        self.assertIn('<div class="shell" data-pane="list">', self.page())
+        self.assertIn('<a data-nav href="/?job=ABC-400&amp;tab=runs" id="tab-runs" class="current" aria-current="true">Runs</a>', self.page(job="ABC-400", tab="runs"))
+        self.assertIn("No spoke has run yet.", self.page(job="ABC-400", tab="runs"))
+        self.assertIn("No job matches this filter.", self.page(show="working"))
+        for name in ("health", "alerts", "stats", "list", "detail", "needs"):
+            self.assertEqual(page.count(f'data-region="{name}"'), 1, name)
 
     def test_history_finds_jobs_runs_and_reviews(self):
         self.reach_pr_open()
         self.write_review(7, "Posted one COMMENT review with 2 findings.")
-        page = self.page()
+        self.assertIn('<span>Review-watch</span><span class="idle">off</span>', self.page())
+        page = self.page(panel="reviews")
         self.assertIn('<a href="https://github.com/acme/widgets/pull/7">acme/widgets#7</a>', page)
+        self.assertIn("Review-watch not running: type /review-watch in the control session", page)
         kinds = {row["kind"] for row in self.board.search(self.history, "ABC-400")}
         self.assertTrue({"job", "run", "event"} <= kinds, kinds)
         reviews = self.board.search(self.history, "findings")
         self.assertEqual([(row["kind"], row["url"]) for row in reviews], [("review", "https://github.com/acme/widgets/pull/7")])
-        self.assertIn("<mark>findings</mark>", self.board.page(self.history, "findings"))
-        results = self.board.page(self.history, "ABC-400")
-        self.assertEqual(results.count('<div class="group">'), 1)
+        self.assertIn("<mark>findings</mark>", self.page("findings"))
+        results = self.page("ABC-400")
+        self.assertEqual(results.count('<div class="group-match">'), 1)
         self.assertIn("<strong>ABC-400 fix/ABC-400: hide archived projects in the list</strong>", results)
         self.assertIn("Search · 1 job, 0 reviews match", results)
 
@@ -1065,22 +1149,38 @@ class BoardTest(HubTest):
         self.set_view("100", headRefOid=job["pushed_sha"], statusCheckRollup=[{"__typename": "CheckRun", "name": "smoke", "status": "IN_PROGRESS"}])
         self.tick()
         page = self.page()
-        self.assertIn('On GitHub. Waiting on:</p><ul class="waits"><li>1 check running (smoke)</li><li>no approval yet</li></ul>', page)
-        self.assertEqual(self.step(page, "PR"), ("active", None))
+        self.assertIn('<p>The PR is open on GitHub.</p><p>Waiting on:</p><ul class="waits"><li>1 check running (smoke)</li><li>no approval yet</li></ul>', page)
+        self.assertEqual(self.step(page, "PR"), ("current github", ""))
+        self.assertIn('<span class="why" title="1 check running (smoke) +1">1 check running (smoke) +1</span>', page)
+        self.assertIn("<h3>On GitHub · 1</h3>", page)
 
         green = {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        self.set_view("100", headRefOid=job["pushed_sha"], statusCheckRollup=[green])
+        self.tick_until(lambda job: job["state"] == "ready")
+        page = self.page()
+        self.assertIn("<span>Awaiting approval</span></p><p>Green build, no open review-bot thread, branch updated. It waits for an approval; it cannot merge before that.</p>", page)
+        self.assertEqual((self.step(page, "Ready"), self.step(page, "Done")), (("current approval", ""), ("todo", "")))
+        self.assertIn("<title>Agent hub</title>", page)
+        self.assertNotIn("merge ABC-400", self.body(page))
+
         self.set_view("100", headRefOid=job["pushed_sha"], reviewDecision="APPROVED", statusCheckRollup=[green])
         self.tick()
         page = self.page()
-        self.assertIn("<strong>Ready to merge</strong>", page)
-        self.assertIn('<code class="cmd" title="Click to copy">merge ABC-400</code>', page)
-        self.assertEqual(self.step(page, "Done"), ("done", None))
+        self.assertIn("<span>Ready to merge</span>", page)
+        self.assertIn('<code class="cmd" tabindex="0" title="Click to copy">merge ABC-400</code>', page)
+        self.assertEqual(self.step(page, "Done"), ("done", ""))
+        self.assertIn('<b>0</b>Needs you', page)
+        self.assertIn("<title>(1) Agent hub</title>", page)
         self.set_view("100", state="MERGED")
         self.tick()
         self.assertEqual(self.job()["state"], "merged")
         page = self.page()
-        self.assertNotIn('id="job-ABC-400"', page)
-        self.assertIn("<h2>Merged or closed</h2>", page)
+        self.assertNotIn('id="row-ABC-400"', page)
+        self.assertIn("No open jobs.", page)
+        self.assertIn("<span>Merged or closed</span></p><p>PR merged on GitHub</p>", page)
+        history = self.page(show="history")
+        self.assertIn('<section class="group group-history"><h3>Merged or closed · 1</h3><a data-nav href="/?job=ABC-400&amp;list=history" id="row-ABC-400"', history)
+        self.assertEqual(self.step(history, "Done"), ("done", ""))
 
     def test_a_render_error_still_serves_a_page_that_reloads(self):
         with mock.patch.object(self.board, "page", side_effect=KeyError("waiting")):
@@ -1090,6 +1190,19 @@ class BoardTest(HubTest):
         self.assertIn("KeyError", text)
         self.assertIn("setInterval(refresh, 5000)", text)
         self.assertEqual(self.board.BoardHandler.respond(self.board.urllib.parse.urlsplit("/nope")), (404, None))
+
+    def test_the_board_takes_no_posts(self):
+        server = self.board.http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.board.BoardHandler)
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            connection.request("POST", "/handoff", "what=ABC-552", {"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(connection.getresponse().status, 501)
+        finally:
+            connection.close()
+            thread.join()
+            server.server_close()
 
     def test_the_card_shows_how_long_each_role_worked_and_links_the_kept_review_report(self):
         report = self.root / "scratch-report.md"
@@ -1104,19 +1217,33 @@ class BoardTest(HubTest):
         self.assertTrue(kept.is_file())
         self.assertIn(f"ABC-400: review report: {kept}", self.events())
         page = self.page()
-        self.assertEqual((self.step(page, "Develop"), self.step(page, "PR")), (("done", "0 min"), ("active", None)))
+        self.assertEqual((self.step(page, "Develop"), self.step(page, "PR")), (("done", "0 min"), ("current github", "")))
         self.assertIn(
-            '<div class="tldr"><p><strong>Why</strong> Archived projects cluttered the list.</p><p><strong>Fix</strong> The list leaves them out.</p>'
-            '<div class="diagram" data-source="flowchart LR\n  A[&quot;GET /projects&quot;] --&gt; B[&quot;skip archived&quot;]"></div></div>',
+            '<div class="summary"><b>Why</b><span>Archived projects cluttered the list.</span><b>Fix</b><span>The list leaves them out.</span></div>'
+            '<details id="diagram-ABC-400"><summary>Implementation diagram</summary>'
+            '<div class="diagram" data-source="flowchart LR\n  A[&quot;GET /projects&quot;] --&gt; B[&quot;skip archived&quot;]"></div></details>',
             page,
         )
         self.assertIn("mermaid.render(", page)
-        stages = re.findall(r'<li class="event( middle)?" data-stage="(\w+)"><time>[^<]*</time><span>([^<]{0,13})', page)
+        event = r'<li class="(notice|event)" data-stage="(\w+)"><span class="dot" title="\w+"></span><time>[^<]*</time><span class="text">([^<]{0,13})'
+        recent = re.findall(event, page)
+        self.assertEqual(len(recent), 5)
+        self.assertEqual(recent[0], ("notice", "pr", "opened PR #10"))
+        stages = re.findall(event, self.page(job="ABC-400", tab="events"))
+        self.assertGreater(len(stages), 5)
         self.assertEqual([stage for _, stage, _ in stages[:4]], ["queued", "queued", "queued", "developer"])
-        self.assertEqual(stages[-2:], [("", "reviewer", "review report"), ("", "pr", "opened PR #10")])
-        self.assertEqual(page.count('<li class="gap">'), int(len(stages) > 13))
-        self.assertEqual(sum(1 for fold, _, _ in stages if fold), max(0, len(stages) - 13))
-        self.assertIn('.card[data-filter="reviewer"] .event:not([data-stage="reviewer"]) { display: none; }', page)
+        self.assertEqual(stages[-2:], [("event", "reviewer", "review report"), ("notice", "pr", "opened PR #10")])
+        reviewer = re.findall(event, self.page(job="ABC-400", tab="events", stage="reviewer"))
+        self.assertEqual({stage for _, stage, _ in reviewer}, {"reviewer"})
+        self.assertLess(len(reviewer), len(stages))
+        runs = self.page(job="ABC-400", tab="runs")
+        self.assertIn("Time worked: Develop 0 min · Document 0 min · Review 0 min", runs)
+        self.assertEqual(re.findall(r'<td class="mono">(\d+)</td><td>(\w+)</td>', runs), [("1", "developer"), ("2", "documenter"), ("3", "reviewer")])
+        self.assertRegex(runs, r'done<br><span class="small">[^<]*</span></td><td><a href="/entry/\d+" target="_blank">result</a>')
+        self.assertNotIn("$", self.body(runs))
+        review = self.page(job="ABC-400", tab="review")
+        self.assertIn("<li><strong>Must fix:</strong> guard empty entries</li>", review)
+        self.assertIn(f'<p class="small">{kept}</p>', review)
         self.assertIn('<a href="/report/ABC-400" target="_blank">review report</a>', page)
         shown = self.board.BoardHandler.render(self.board.urllib.parse.urlsplit("/report/ABC-400"))
         self.assertIn("<li><strong>Must fix:</strong> guard empty entries</li>", shown)
@@ -1131,13 +1258,13 @@ class BoardTest(HubTest):
         self.tick(2)
         self.assertEqual(self.job()["state"], "developing")
         page = self.page()
-        self.assertEqual((self.step(page, "Review"), self.step(page, "PR")), (("done", "0 min"), ("warning", None)))
+        self.assertEqual((self.step(page, "Review"), self.step(page, "PR")), (("done", "0 min"), ("current attention", "")))
         self.assertIn(
-            '<p class="round"><strong>Fixing PR feedback, round 1</strong> · 1 new review comment(s) · <span class="path">'
-            '<span class="current">Develop</span> › <span class="todo">Document</span> › <span class="todo">Review</span> › <span class="todo">Push</span></span></p>',
+            '<div class="round"><p><strong>Fixing PR feedback, round 1</strong> · 1 new review comment(s)</p><div class="roundsteps">'
+            '<span class="current">Develop</span><span class="todo">Document</span><span class="todo">Review</span><span class="todo">Push</span></div></div>',
             page,
         )
-        self.assertIn("· 1 PR fix round</p>", page)
+        self.assertIn("· 1 PR fix round · branch", page)
 
     def test_a_job_the_reviewer_sent_back_stays_on_the_review_step(self):
         fix = {"claim": "empty list crashes", "location": "app.py:1", "evidence": "failed", "fix": "guard it"}
@@ -1149,16 +1276,16 @@ class BoardTest(HubTest):
         self.enqueue()
         self.tick_until(lambda job: job["hold"] is not None)
         page = self.page()
-        self.assertEqual(self.step(page, "Review"), ("warning", "0 min"))
+        self.assertEqual(self.step(page, "Review"), ("current attention", "0 min"))
         self.assertIn("<strong>Fixing review findings, round 1</strong> · the reviewer asked for fixes", page)
-        self.assertIn('<span class="current">Develop</span> › <span class="todo">Document</span> › <span class="todo">Review again</span>', page)
+        self.assertIn('<span class="current">Develop</span><span class="todo">Document</span><span class="todo">Review again</span>', page)
 
     def test_a_search_match_opens_its_whole_text(self):
         self.reach_pr_open()
         self.board.index_all(self.history)
         run_entry = next(row for row in self.board.search(self.history, "reviewer") if row["kind"] == "run")
-        self.assertIn(f'<a class="match" href="/entry/{run_entry["id"]}"', self.board.page(self.history, "reviewer"))
-        self.assertIn('<a href="/#job-ABC-400">card</a>', self.board.page(self.history, "reviewer"))
+        self.assertIn(f'<a class="match" href="/entry/{run_entry["id"]}"', self.page("reviewer"))
+        self.assertIn('<a data-nav href="/?job=ABC-400">open</a>', self.page("reviewer"))
         entry = self.board.BoardHandler.render(self.board.urllib.parse.urlsplit(f"/entry/{run_entry['id']}"))
         self.assertIn("<h1>ABC-400 reviewer: done</h1>", entry)
         self.assertIn('<pre class="entry">reviewer step</pre>', entry)

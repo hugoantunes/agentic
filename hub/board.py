@@ -5,6 +5,8 @@ The board reads the hub's state.json, events.log and runs/<job>/runs.jsonl, revi
 state.json and pid file, and the session transcripts under ~/.claude/projects. It changes none of
 them. Its one write is history.db next to hub.py: a SQLite full-text index that a background
 thread refreshes every INDEX_SECONDS, so the history outlives the hub's state and can be searched.
+The page is a console: a job list on the left, the selected job on the right. The URL holds what
+is selected (`job`, `tab`, `list`, `stage`, `q`, `view`), so every state of the page is a link.
 DESIGN.md next to this file is the spec.
 
 Usage:
@@ -27,7 +29,7 @@ import urllib.parse
 import zlib
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 
 def load_hub():
@@ -46,10 +48,10 @@ INDEX_SECONDS = 10
 MESSAGE_CHARS = 400
 SUMMARY_CHARS = 300
 JOB_EVENTS = 1000
-HISTORY_HEAD = 3
-HISTORY_TAIL = 10
+RECENT_EVENTS = 5
+ROW_CHARS = 60
 NOTICE_CHARS = 200
-DONE_JOBS = 5
+DONE_JOBS = 30
 TODAY_REVIEWS = 20
 SEARCH_ROWS = 2000
 SEARCH_GROUPS = 30
@@ -308,7 +310,9 @@ STAGE_OF_STATE = {
 }
 ROUND_STEPS = (("developer", "Develop"), ("documenter", "Document"), ("reviewer", "Review"))
 ROUND_EVENT = re.compile(r"^PR #\d+: (.*?)(?:; developer round \d+(?:/\d+)?|, after \d+ developer rounds)")
-NEEDS_TITLES = {"warning": "Needs you", "critical": "Blocked", "good": "Ready to merge"}
+FINISHED_EVENT = re.compile(r"^finished: (.*?);")
+NEEDS_TITLES = {"attention": "Needs you", "error": "Intervention required", "good": "Ready to merge"}
+SELF_CLEARING_BLOCKS = ("usage_limit", "docker")
 EVENT_STAGES = (
     (re.compile(r"^(?:the )?developer\b"), "developer"),
     (re.compile(r"^(?:the )?documenter\b"), "documenter"),
@@ -318,136 +322,248 @@ EVENT_STAGES = (
     (re.compile(r"^(?:opened |rebased |cannot rebase )?PR #|^pushed |^replied to |^\d+ (?:review-bot thread|drafted PR repl)"), "pr"),
     (re.compile(r"^(?:re)?queued|^created |^developing in "), "queued"),
 )
-STAGE_RULE = (
-    '.card[data-filter="{stage}"] .event:not([data-stage="{stage}"]) {{ display: none; }}\n'
-    '.card[data-filter="{stage}"] .step[data-stage="{stage}"] {{ background: var(--page); }}'
-)
+TABS = (("overview", "Overview"), ("plan", "Plan"), ("review", "Review"), ("runs", "Runs"), ("events", "Events"))
+LIST_TABS = (("all", "All"), ("active", "Active"), ("history", "History"))
+GROUPS = (("needs", "Needs you"), ("running", "Running"), ("github", "On GitHub"), ("queued", "Queued or waiting"), ("history", "Merged or closed"))
+VIEW_PARAMS = (("job", "job"), ("tab", "tab"), ("show", "list"), ("stage", "stage"), ("query", "q"), ("panel", "view"))
+REVIEWS_PANEL = "reviews"
 
 STYLE = """
-:root { color-scheme: light dark; --page: #f6f6f5; --surface: #ffffff; --ink: #1b1b1a; --ink-2: #6b6b68;
-  --hairline: #e4e4e1; --edge: #c9c9c5; --active: #2563c9; --good: #1f8a3b; --warning: #b77400;
-  --critical: #c8322f; --mark: #fff1c2; --mono: ui-monospace, SFMono-Regular, Menlo, monospace; }
+:root { color-scheme: light dark; --top: #191c23; --top-ink: #f3f4f6; --top-muted: #b3bac6; --top-field: #292d37; --top-edge: #414651;
+  --canvas: #f7f8fa; --panel: #ffffff; --border: #e1e4e9; --ink: #242833; --muted: #707786; --accent: #4f46e5; --accent-soft: #eef2ff;
+  --accent-edge: #a5b4fc; --running: #2563eb; --good: #16a34a; --attention: #b45309; --error: #dc2626; --github: #556070; --idle: #9299a6;
+  --track: #dce1e8; --mark: #fff1c2; --mono: ui-monospace, SFMono-Regular, Menlo, monospace; }
 @media (prefers-color-scheme: dark) {
-  :root { --page: #111110; --surface: #1a1a19; --ink: #ececea; --ink-2: #9a9a96; --hairline: #2c2c2a;
-    --edge: #454542; --active: #6aa1f5; --good: #4fb86a; --warning: #e0a030; --critical: #ef6a66; --mark: #4a3a00; }
+  :root { --canvas: #14161b; --panel: #1b1e25; --border: #2d313b; --ink: #e8eaee; --muted: #9aa1ae; --accent: #8b8ff5; --accent-soft: #242745;
+    --accent-edge: #4b50a8; --running: #6aa1f5; --good: #4fb86a; --attention: #e0a030; --error: #ef6a66; --github: #a3acba; --idle: #6f7683;
+    --track: #343945; --mark: #4a3a00; }
 }
 * { box-sizing: border-box; }
-body { background: var(--page); color: var(--ink); margin: 0; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-main { max-width: 1000px; margin: 0 auto; padding: 16px 24px 64px; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--panel); color: var(--ink); font: 13.5px/1.5 Inter, Geist, system-ui, -apple-system, "Segoe UI", sans-serif; }
+#app { height: 100dvh; display: flex; flex-direction: column; }
 a { color: inherit; text-underline-offset: 2px; }
 button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding-bottom: 12px; border-bottom: 1px solid var(--hairline); }
-h1 { font-size: 15px; font-weight: 600; margin: 0; }
-.muted { color: var(--ink-2); }
-.search { flex: 1; min-width: 240px; display: flex; }
-.search input { flex: 1; font: inherit; padding: 5px 10px; border: 1px solid var(--edge); border-radius: 4px; background: var(--surface); color: var(--ink); }
-#updated { font-family: var(--mono); font-size: 12px; }
-#notify { border: 1px solid var(--edge); border-radius: 4px; padding: 3px 10px; background: var(--surface); }
+a:focus-visible, button:focus-visible, input:focus-visible, summary:focus-visible, code.cmd:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+h1, h2, h3, p { margin: 0; }
+.muted, .small { color: var(--muted); }
+.small { font-size: 12px; }
+.top { flex: none; min-height: 52px; background: var(--top); color: var(--top-ink); display: flex; flex-wrap: wrap; align-items: center; gap: 6px 22px; padding: 8px 24px; }
+.wordmark { font-size: 18px; font-weight: 650; letter-spacing: -.5px; text-decoration: none; }
+.search { flex: 0 1 540px; min-width: 180px; display: flex; }
+.search input { flex: 1; min-width: 0; font: inherit; padding: 6px 12px; border: 1px solid var(--top-edge); border-radius: 6px; background: var(--top-field); color: var(--top-ink); }
+.search input::placeholder { color: var(--top-muted); }
+.health { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; font-size: 12px; color: var(--top-muted); }
+.health .good { color: #4ade80; }
+.health .attention { color: #fbbf24; }
+.health .error { color: #f87171; }
+#updated { font-family: var(--mono); }
+#notify { border: 1px solid var(--top-edge); border-radius: 6px; padding: 2px 10px; color: var(--top-ink); }
 #notify, .notify-on, .notify-denied { display: none; }
 body[data-notify="default"] #notify, body[data-notify="granted"] .notify-on, body[data-notify="denied"] .notify-denied { display: inline; }
-.chips { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 10px 0 2px; }
-.status { display: inline-flex; align-items: center; gap: 6px; }
-.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--edge); flex: none; }
-.good > .dot { background: var(--good); }
-.active > .dot { background: var(--active); }
-.warning > .dot { background: var(--warning); }
-.critical > .dot { background: var(--critical); }
-.warning.status, .critical.status { font-weight: 600; }
-.summary { margin: 0 0 16px; }
-h2 { font-size: 12px; font-weight: 600; letter-spacing: .03em; text-transform: uppercase; color: var(--ink-2); margin: 28px 0 8px; }
-.card { background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 16px 18px; margin: 8px 0; }
-.card h3 { font-size: 15px; font-weight: 600; margin: 0; }
-.card h3 .id { font-family: var(--mono); font-size: 13px; margin-right: 10px; color: var(--ink-2); }
-.meta { margin: 2px 0 0; color: var(--ink-2); }
-.stepper { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; list-style: none; margin: 14px 0 10px; padding: 0; }
-.step { border-top: 3px solid var(--hairline); color: var(--ink-2); font-size: 12px; }
-.step > * { display: block; width: 100%; text-align: left; padding: 5px 2px 4px; }
-.step button:hover .label { text-decoration: underline; }
-.step.done { border-color: var(--good); color: var(--ink); }
-.step.active { border-color: var(--active); color: var(--ink); font-weight: 600; }
-.step.warning { border-color: var(--warning); color: var(--ink); font-weight: 600; }
-.step.critical { border-color: var(--critical); color: var(--ink); font-weight: 600; }
-.step .label, .step .time { display: block; }
-.step .time { font: 11px var(--mono); font-weight: 400; color: var(--ink-2); }
-.tldr { margin: 10px 0 0; padding-left: 12px; border-left: 2px solid var(--edge); max-width: 820px; }
-.tldr p { margin: 2px 0; }
-.tldr strong { display: inline-block; min-width: 2.6em; font-weight: 600; }
-.diagram { margin: 8px 0 2px; overflow-x: auto; white-space: pre-wrap; font: 12px var(--mono); color: var(--ink-2); }
-.diagram svg { max-width: 100%; height: auto; }
-.round { margin: 0 0 10px; }
-.round .path { color: var(--ink-2); }
-.round .path .done { color: var(--ink); }
-.round .path .current { color: var(--ink); font-weight: 600; }
-.now { margin: 4px 0; }
-.waits { margin: 0 0 8px; padding-left: 20px; color: var(--ink-2); }
-.quote { margin: 4px 0 8px; padding: 6px 12px; border-left: 2px solid var(--edge); color: var(--ink-2); }
-.needs { border: 1px solid var(--hairline); border-left: 3px solid var(--warning); border-radius: 6px; background: var(--surface); padding: 10px 16px; margin: 0 0 8px; }
-.needs.critical { border-left-color: var(--critical); }
-.needs.good { border-left-color: var(--good); }
-.needs p { margin: 3px 0; }
-code { font: 12px var(--mono); background: var(--page); border: 1px solid var(--hairline); border-radius: 4px; padding: 1px 6px; }
+.chip { display: inline-flex; align-items: center; gap: 7px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: none; }
+.good { color: var(--good); }
+.running { color: var(--running); }
+.attention { color: var(--attention); }
+.error { color: var(--error); }
+.github { color: var(--github); }
+.approval { color: var(--accent); }
+.idle { color: var(--idle); }
+.alerts:empty { display: none; }
+.alerts { flex: none; display: flex; flex-wrap: wrap; gap: 4px 20px; padding: 7px 24px; background: var(--canvas); border-bottom: 1px solid var(--border); font-weight: 600; }
+.stats { flex: none; min-height: 60px; display: grid; grid-template-columns: repeat(4, 1fr); align-items: stretch; background: var(--canvas); border-bottom: 1px solid var(--border); }
+.stat { display: flex; align-items: center; gap: 12px; padding: 4px 24px; border-right: 1px solid var(--border); color: var(--muted); text-decoration: none; white-space: nowrap; }
+.stat:last-child { border-right: none; }
+.stat b { font-size: 24px; line-height: 1; font-weight: 650; color: var(--ink); font-variant-numeric: tabular-nums; }
+.stat-working b { color: var(--running); }
+.stat-needs b { color: var(--attention); }
+.stat.current { box-shadow: inset 0 -2px var(--accent); color: var(--ink); }
+.stat:hover { background: var(--panel); }
+.shell { flex: 1; min-height: 0; display: grid; grid-template-columns: 320px minmax(0, 1fr); }
+aside { background: var(--canvas); border-right: 1px solid var(--border); padding: 16px 14px; overflow: auto; }
+main { overflow: auto; padding: 24px 32px 56px; min-width: 0; }
+.workspace { max-width: 1120px; margin: 0 auto; }
+.aside-title { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 10px; }
+.aside-title h2 { font-size: 15px; font-weight: 650; }
+.filters { display: flex; gap: 2px; padding: 3px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
+.filters a { flex: 1; text-align: center; padding: 4px; border-radius: 4px; font-size: 12px; text-decoration: none; color: var(--muted); }
+.filters a.current { background: var(--border); color: var(--ink); font-weight: 650; }
+.group { margin-top: 20px; }
+.group h3, .eyebrow { font-size: 11px; letter-spacing: .07em; text-transform: uppercase; font-weight: 650; color: var(--muted); margin-bottom: 8px; }
+.group-needs h3 { color: var(--attention); }
+.job { display: block; padding: 10px 12px; margin-bottom: 7px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; text-decoration: none; }
+.job:hover { border-color: var(--accent-edge); }
+.job.selected { background: var(--accent-soft); border-color: var(--accent-edge); box-shadow: inset 3px 0 var(--accent); }
+.job .ident { display: flex; align-items: center; gap: 7px; font: 12px var(--mono); color: var(--muted); }
+.job .name { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-weight: 600; margin: 4px 0; overflow-wrap: anywhere; }
+.job .line { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; }
+.job .line .why { color: var(--muted); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.state { font-weight: 600; white-space: nowrap; }
+.mini { display: flex; gap: 3px; margin-top: 8px; }
+.mini i { height: 3px; flex: 1; border-radius: 2px; background: var(--track); }
+.mini i.done { background: var(--good); }
+.mini i.current { background: currentColor; }
+.aside-foot { margin-top: 24px; border-top: 1px solid var(--border); padding-top: 6px; }
+.aside-foot a { display: flex; justify-content: space-between; gap: 10px; padding: 8px 5px; border-radius: 6px; text-decoration: none; }
+.aside-foot a.current { background: var(--accent-soft); }
+.empty { color: var(--muted); padding: 12px 0; }
+.back { display: none; margin-bottom: 14px; }
+.note { border: 1px solid var(--border); border-left: 3px solid var(--attention); border-radius: 6px; padding: 8px 14px; margin-bottom: 16px; background: var(--canvas); }
+.topline { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.topline h1 { font-size: 23px; line-height: 1.25; letter-spacing: -.4px; margin: 4px 0 6px; overflow-wrap: anywhere; }
+.eyebrow { margin-bottom: 0; font-family: var(--mono); letter-spacing: .03em; }
+.meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.button { flex: none; border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; background: var(--panel); text-decoration: none; white-space: nowrap; }
+.button:hover { background: var(--canvas); }
+.status { border: 1px solid var(--border); border-left: 3px solid var(--idle); border-radius: 7px; background: var(--canvas); padding: 12px 16px; margin: 20px 0 22px; color: var(--ink); }
+.status.running { border-left-color: var(--running); }
+.status.attention { border-left-color: var(--attention); }
+.status.error { border-left-color: var(--error); }
+.status.github { border-left-color: var(--github); }
+.status.approval { border-left-color: var(--accent); }
+.status.good { border-left-color: var(--good); }
+.status > .lead { display: flex; align-items: center; gap: 8px; font-weight: 650; margin-bottom: 4px; }
+.status p { margin: 4px 0; }
+.status ul { margin: 4px 0; padding-left: 20px; }
+.quote { padding: 6px 12px; border-left: 2px solid var(--border); color: var(--muted); overflow-wrap: anywhere; }
+.question { font-weight: 600; margin-top: 10px; }
+.option { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin: 8px 0; background: var(--panel); }
+.option strong { display: block; }
+.tag { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--accent); font-weight: 650; }
+code { font: 12px var(--mono); background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; overflow-wrap: anywhere; }
 code.cmd { cursor: pointer; }
 code.cmd[data-copied]::after { content: "  copied"; color: var(--good); font-family: system-ui, sans-serif; }
-.history { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--hairline); }
-.history-title { margin: 0 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--ink-2); font-weight: 600; }
-.history-title button { text-transform: none; letter-spacing: 0; font-weight: 400; text-decoration: underline; margin-left: 8px; }
-.events { list-style: none; margin: 0; padding: 0; font-size: 12.5px; }
-.events li { padding: 2px 0; display: flex; gap: 12px; align-items: baseline; }
-.events time { color: var(--ink-2); font: 12px var(--mono); flex: none; min-width: 8.5em; }
-.events .gap button { color: var(--ink-2); text-decoration: underline; }
-.card:not([data-filter]) .event.middle, .card:not([data-filter]) .reset, .card[data-filter] .gap { display: none; }
-STAGE_RULES
-.row { display: flex; gap: 12px; align-items: baseline; padding: 7px 0; border-top: 1px solid var(--hairline); }
+.pipeline { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); list-style: none; margin: 12px 0 14px; padding: 0; text-align: center; }
+.step { position: relative; font-size: 12px; color: var(--muted); }
+.step:not(:last-child)::after { content: ""; position: absolute; top: 12px; left: 50%; width: 100%; height: 2px; background: var(--track); }
+.step.done:not(:last-child)::after { background: var(--good); opacity: .55; }
+.step > * { position: relative; z-index: 1; display: block; text-decoration: none; }
+.node { display: grid; place-items: center; width: 25px; height: 25px; margin: 0 auto 6px; border-radius: 50%; background: var(--canvas); border: 1px solid var(--track); font-size: 12px; }
+.step.done { color: var(--ink); }
+.step.done .node { color: var(--good); border-color: var(--good); }
+.step.current { font-weight: 700; }
+.step.current .node { background: currentColor; border-color: currentColor; }
+.step.current .node span { color: var(--panel); }
+.step.running { color: var(--running); }
+.step.attention { color: var(--attention); }
+.step.error { color: var(--error); }
+.step.github { color: var(--github); }
+.step.approval { color: var(--accent); }
+.step.good { color: var(--good); }
+.step.idle { color: var(--idle); }
+.step .label, .step .time { display: block; }
+.step a:hover .label { text-decoration: underline; }
+.step .time { font: 11px var(--mono); font-weight: 400; color: var(--muted); min-height: 17px; }
+.round { border: 1px solid var(--border); border-radius: 6px; background: var(--canvas); padding: 10px 12px; margin-bottom: 14px; }
+.roundsteps { display: flex; gap: 8px; margin-top: 8px; }
+.roundsteps span { flex: 1; text-align: center; font-size: 12px; padding: 6px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel); color: var(--muted); }
+.roundsteps .done { color: var(--ink); border-color: var(--good); }
+.roundsteps .current { color: var(--ink); font-weight: 650; border-color: var(--running); }
+.outcome { margin: 0 0 14px; }
+.tabs { display: flex; gap: 22px; margin: 16px 0 20px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); overflow-x: auto; }
+.tabs a { padding: 11px 4px 9px; color: var(--muted); border-bottom: 2px solid transparent; text-decoration: none; white-space: nowrap; }
+.tabs a.current { color: var(--accent); border-bottom-color: var(--accent); font-weight: 650; }
+.pane h2 { font-size: 15px; font-weight: 650; margin: 0 0 10px; }
+.pane h2:not(:first-child) { margin-top: 24px; }
+.summary { display: grid; grid-template-columns: 48px 1fr; gap: 8px 12px; max-width: 860px; }
+.summary b { font-weight: 650; }
+details { border: 1px solid var(--border); background: var(--canvas); border-radius: 6px; padding: 10px 14px; margin: 14px 0; }
+summary { cursor: pointer; color: var(--muted); }
+.diagram { margin: 12px 0 2px; overflow-x: auto; white-space: pre-wrap; font: 12px var(--mono); color: var(--muted); }
+.diagram svg { max-width: 100%; height: auto; }
+.pane-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.events { list-style: none; margin: 0; padding: 0; }
+.events li { display: grid; grid-template-columns: 8px 8.5em 1fr; gap: 12px; align-items: baseline; padding: 5px 0; border-top: 1px solid var(--border); }
+.events li:first-child { border-top: none; }
+.events time { font: 12px var(--mono); color: var(--muted); }
+.events .text { overflow-wrap: anywhere; }
+.events .notice .text { font-weight: 600; }
+.events .dot { width: 7px; height: 7px; color: var(--track); }
+.events .notice .dot { color: var(--accent); }
+.kind { font-size: 11px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
+.stagefilter { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.stagefilter a { border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; font-size: 12px; text-decoration: none; color: var(--muted); }
+.stagefilter a.current { border-color: var(--accent); color: var(--accent); font-weight: 650; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+td.mono { font: 12px var(--mono); white-space: nowrap; }
+.row { display: flex; gap: 12px; align-items: baseline; padding: 7px 0; border-top: 1px solid var(--border); }
 .row:first-child { border-top: none; }
-.row time { color: var(--ink-2); font: 12px var(--mono); flex: none; min-width: 7em; }
-.kind { flex: none; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; color: var(--ink-2); min-width: 4.5em; }
-.group { padding: 12px 0; border-top: 1px solid var(--hairline); }
-.group:first-child { border-top: none; }
-.group p { margin: 0 0 4px; }
+.row time { color: var(--muted); font: 12px var(--mono); flex: none; min-width: 7em; }
+.group-match { padding: 12px 0; border-top: 1px solid var(--border); }
+.group-match:first-child { border-top: none; }
+.group-match p { margin: 0 0 4px; }
+.matches { list-style: none; margin: 0; padding: 0; }
+.matches li { display: flex; gap: 12px; align-items: baseline; padding: 2px 0; }
+.matches time { color: var(--muted); font: 12px var(--mono); flex: none; min-width: 8.5em; }
+.matches .kind { flex: none; min-width: 4.5em; }
 .match { text-decoration: none; }
 .match:hover { text-decoration: underline; }
 .entry { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 0; }
-.panel { background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 4px 18px; }
-.empty { color: var(--ink-2); padding: 12px 0; }
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 4px 18px; }
 mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 2px; }
 .plan { max-width: 860px; font-size: 14px; }
 .plan > :first-child { margin-top: 0; }
 .plan h1 { font-size: 20px; margin: 16px 0 8px; }
-.plan h2 { font-size: 16px; text-transform: none; letter-spacing: 0; color: var(--ink); margin: 22px 0 6px; }
+.plan h2 { font-size: 16px; margin: 22px 0 6px; }
 .plan h3 { font-size: 14px; margin: 16px 0 4px; }
 .plan p { margin: 6px 0; }
 .plan ul, .plan ol { margin: 4px 0; padding-left: 24px; }
 .plan li { margin: 3px 0; }
-.plan pre { background: var(--page); border: 1px solid var(--hairline); border-radius: 4px; padding: 8px 12px; overflow-x: auto; }
+.plan pre { background: var(--canvas); border: 1px solid var(--border); border-radius: 4px; padding: 8px 12px; overflow-x: auto; }
 .plan pre code { border: none; padding: 0; background: none; }
-.plan table { border-collapse: collapse; margin: 8px 0; }
-.plan th, .plan td { border: 1px solid var(--hairline); padding: 4px 10px; text-align: left; vertical-align: top; }
-.plan blockquote { margin: 8px 0; padding-left: 12px; border-left: 2px solid var(--edge); color: var(--ink-2); }
-article.plan { padding: 24px 32px; }
+.plan table { width: auto; margin: 8px 0; }
+.plan th, .plan td { border: 1px solid var(--border); padding: 4px 10px; }
+.plan blockquote { margin: 8px 0; padding-left: 12px; border-left: 2px solid var(--border); color: var(--muted); }
+.page { max-width: 960px; margin: 0 auto; padding: 24px 32px 64px; }
+.page h1 { font-size: 20px; margin: 12px 0 6px; }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 24px 32px; margin: 12px 0; }
+.box { border: 1px solid var(--border); border-left: 3px solid var(--error); border-radius: 6px; padding: 12px 16px; margin: 24px; }
+.box p { margin: 3px 0; }
+@media (max-width: 1000px) {
+  .shell { grid-template-columns: 270px minmax(0, 1fr); }
+  main { padding: 20px 20px 48px; }
+  .stat { padding: 4px 14px; }
+}
+@media (max-width: 760px) {
+  .top { padding: 8px 12px; gap: 6px 10px; }
+  .health .extra { display: none; }
+  .alerts { padding: 7px 12px; }
+  .stats { min-height: 52px; }
+  .stat { flex-direction: column; align-items: flex-start; gap: 0; padding: 4px 10px; font-size: 11px; }
+  .stat b { font-size: 18px; }
+  .shell { display: block; overflow: auto; }
+  aside, main { overflow: visible; border-right: none; }
+  .shell[data-pane="list"] main, .shell[data-pane="detail"] aside { display: none; }
+  .back { display: inline-block; }
+  .topline { flex-direction: column; gap: 6px; }
+  .topline h1 { font-size: 20px; }
+  .pipeline { overflow-x: auto; grid-template-columns: repeat(7, minmax(64px, 1fr)); }
+  .tabs { gap: 14px; }
+  .events li { grid-template-columns: 8px 6.5em 1fr; }
+  .page { padding: 16px 14px 48px; }
+  .card { padding: 16px; }
+}
 """
 
 SCRIPT = """
-const FILTERS = "hub-board-filters";
 const NOTIFIED = "hub-board-notified";
 const stored = (store, key, fallback) => JSON.parse(store.getItem(key) || fallback);
-const restore = () => {
-  for (const [id, stage] of Object.entries(stored(sessionStorage, FILTERS, "{}"))) {
-    const card = document.getElementById(id);
-    if (card) card.dataset.filter = stage;
-  }
-};
 const permission = () => ("Notification" in window ? Notification.permission : "unsupported");
 const announce = () => {
   document.body.dataset.notify = permission();
-  const boxes = [...document.querySelectorAll(".needs[data-need]")];
+  const needs = [...document.querySelectorAll("[data-need]")];
   const told = new Set(stored(localStorage, NOTIFIED, "[]"));
-  for (const box of boxes) {
-    if (told.has(box.dataset.need) || permission() !== "granted") continue;
-    const note = new Notification(box.dataset.title, { body: box.dataset.body, tag: box.dataset.need });
-    note.onclick = () => { window.focus(); location.hash = box.dataset.job; };
-    told.add(box.dataset.need);
+  for (const need of needs) {
+    if (told.has(need.dataset.need) || permission() !== "granted") continue;
+    const note = new Notification(need.dataset.title, { body: need.dataset.body, tag: need.dataset.need });
+    note.onclick = () => { window.focus(); go(need.dataset.href); };
+    told.add(need.dataset.need);
   }
-  const open = new Set(boxes.map((box) => box.dataset.need));
+  const open = new Set(needs.map((need) => need.dataset.need));
   localStorage.setItem(NOTIFIED, JSON.stringify([...told].filter((need) => open.has(need))));
 };
 let mermaid = null;
@@ -472,57 +588,95 @@ const draw = async () => {
     }
   }
 };
-restore();
+const regions = (root) => new Map([...root.querySelectorAll("[data-region]")].map((region) => [region.dataset.region, region]));
+const content = (region) => {
+  const copy = region.cloneNode(true);
+  copy.querySelector("#updated")?.remove();
+  copy.querySelectorAll("[data-copied]").forEach((element) => element.removeAttribute("data-copied"));
+  copy.querySelectorAll("details[open]").forEach((element) => element.removeAttribute("open"));
+  copy.querySelectorAll(".diagram").forEach((element) => element.replaceChildren());
+  return copy.innerHTML;
+};
+const swap = (region, fresh) => {
+  const open = [...region.querySelectorAll("details[open][id]")].map((element) => element.id);
+  const focused = region.contains(document.activeElement) ? document.activeElement.id : "";
+  region.innerHTML = fresh.innerHTML;
+  for (const id of open) {
+    const element = document.getElementById(id);
+    if (element) element.open = true;
+  }
+  if (focused) document.getElementById(focused)?.focus();
+};
+const show = (next, pane = "") => {
+  const shown = regions(document);
+  const fresh = regions(next);
+  const sameShape = shown.size === fresh.size && [...shown.keys()].every((name) => fresh.has(name));
+  if (!sameShape) {
+    document.getElementById("app").innerHTML = next.getElementById("app").innerHTML;
+  } else {
+    const scrolled = [...document.querySelectorAll("aside, main")].map((pane) => [pane, pane.scrollTop]);
+    for (const [name, region] of shown) {
+      if (content(region) !== content(fresh.get(name))) swap(region, fresh.get(name));
+    }
+    for (const [pane, top] of scrolled) pane.scrollTop = top;
+    const stamp = document.getElementById("updated");
+    if (stamp && next.getElementById("updated")) stamp.textContent = next.getElementById("updated").textContent;
+  }
+  const shell = document.querySelector(".shell");
+  if (shell && pane) shell.dataset.pane = pane === "asked" ? next.querySelector(".shell")?.dataset.pane || "list" : pane;
+  document.title = next.title;
+  announce();
+  draw();
+};
+const load = async (url) => {
+  const response = await fetch(url, { cache: "no-store" });
+  return new DOMParser().parseFromString(await response.text(), "text/html");
+};
+const selected = (url) => new URL(url, location.href).searchParams.get("job");
+const busy = () => document.activeElement?.tagName === "INPUT" || !getSelection().isCollapsed;
+async function refresh() {
+  const url = location.href;
+  if (busy() || new URLSearchParams(location.search).get("q")) return;
+  try {
+    const next = await load(url);
+    if (location.href === url && !busy()) show(next);
+  } catch (error) {
+    const stamp = document.getElementById("updated");
+    if (stamp) stamp.textContent = "board unreachable, trying again";
+  }
+}
+async function go(url, push = true, pane = "asked") {
+  try {
+    const next = await load(url);
+    const moved = selected(url) !== selected(location.href);
+    if (push) history.pushState(null, "", url);
+    show(next, pane);
+    if (moved) document.querySelector("main")?.scrollTo(0, 0);
+  } catch (error) {
+    location.href = url;
+  }
+}
 announce();
 draw();
 document.addEventListener("click", (event) => {
   const command = event.target.closest("code.cmd");
   if (command) navigator.clipboard.writeText(command.textContent).then(() => { command.dataset.copied = "1"; });
   if (event.target.closest("#notify")) Notification.requestPermission().then(announce);
-  const show = event.target.closest("button[data-show]");
-  if (!show) return;
-  const card = show.closest(".card");
-  const filters = stored(sessionStorage, FILTERS, "{}");
-  if (!show.dataset.show || card.dataset.filter === show.dataset.show) {
-    delete card.dataset.filter;
-    delete filters[card.id];
-  } else {
-    card.dataset.filter = show.dataset.show;
-    filters[card.id] = show.dataset.show;
-  }
-  sessionStorage.setItem(FILTERS, JSON.stringify(filters));
+  const link = event.target.closest("a[data-nav]");
+  if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  go(link.href, true, link.closest(".stats, .filters") ? "list" : "asked");
 });
-const content = (main) => {
-  const copy = main.cloneNode(true);
-  copy.querySelector("#updated")?.remove();
-  copy.querySelectorAll("[data-copied]").forEach((element) => element.removeAttribute("data-copied"));
-  copy.querySelectorAll("[data-filter]").forEach((element) => element.removeAttribute("data-filter"));
-  copy.querySelectorAll(".diagram").forEach((element) => element.replaceChildren());  return copy.innerHTML;
-};
-async function refresh() {
-  if (document.activeElement?.tagName === "INPUT" || !getSelection().isCollapsed) return;
-  const stamp = document.getElementById("updated");
-  try {
-    const response = await fetch(location.href, { cache: "no-store" });
-    const next = new DOMParser().parseFromString(await response.text(), "text/html");
-    const main = document.querySelector("main");
-    const fresh = next.querySelector("main");
-    if (content(main) !== content(fresh)) {
-      main.innerHTML = fresh.innerHTML;
-      restore();
-      draw();
-    } else if (stamp && next.getElementById("updated")) {
-      stamp.textContent = next.getElementById("updated").textContent;
-    }
-    document.title = next.title;
-    announce();
-  } catch (error) {
-    if (stamp) stamp.textContent = "board unreachable, trying again";
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && event.target.matches?.("code.cmd")) event.target.click();
+  if ((event.metaKey || event.ctrlKey) && event.key === "k") {
+    event.preventDefault();
+    document.querySelector(".search input")?.focus();
   }
-}
-if (!new URLSearchParams(location.search).get("q")) setInterval(refresh, REFRESH_MS);
+});
+window.addEventListener("popstate", () => go(location.href, false));
+setInterval(refresh, REFRESH_MS);
 """
-STYLE = STYLE.replace("STAGE_RULES", "\n".join(STAGE_RULE.format(stage=key) for key, _ in STAGES))
 
 
 def escape(text) -> str:
@@ -647,6 +801,47 @@ class Markdown:
         self.close_lists()
 
 
+class View(NamedTuple):
+    """What the URL selects: the job and its tab, the list filter, the Events tab's stage, a search, or the reviews panel."""
+
+    job: str = ""
+    tab: str = "overview"
+    show: str = "all"
+    stage: str = ""
+    query: str = ""
+    panel: str = ""
+
+
+def view_of(query_string: str) -> View:
+    """The view a URL's query asks for; a value the board doesn't know falls back to the default."""
+    asked = {name: values[0].strip() for name, values in urllib.parse.parse_qs(query_string).items()}
+    view = View(**{field: asked.get(param, "") for field, param in VIEW_PARAMS})
+    return view._replace(
+        tab=view.tab if view.tab in dict(TABS) else View().tab,
+        show=view.show if view.show in LIST_FILTERS else View().show,
+        stage=view.stage if view.stage in dict(STAGES) else "",
+        panel=view.panel if view.panel == REVIEWS_PANEL else "",
+    )
+
+
+def href(view: View, **changes) -> str:
+    """The escaped URL of the view with these changes; a default value stays out of it."""
+    target, default = view._replace(**changes), View()
+    pairs = [(param, getattr(target, field)) for field, param in VIEW_PARAMS if getattr(target, field) != getattr(default, field)]
+    return escape("/?" + urllib.parse.urlencode(pairs)) if pairs else "/"
+
+
+def job_href(view: View, job_id: str, tab: str = "overview", stage: str = "") -> str:
+    return href(view, job=job_id, tab=tab, stage=stage, query="", panel="")
+
+
+def nav(url: str, body: str, classes: str = "", current: bool = False, element_id: str = "") -> str:
+    """A link inside the board: the page script follows it without a reload, and it still works as a plain link."""
+    names = " ".join(filter(None, (classes, "current" if current else "")))
+    attributes = (f' id="{escape(element_id)}"' if element_id else "") + (f' class="{names}"' if names else "") + (' aria-current="true"' if current else "")
+    return f'<a data-nav href="{url}"{attributes}>{body}</a>'
+
+
 def markdown_html(text: str) -> str:
     return Markdown().render(text)
 
@@ -660,9 +855,14 @@ def plan_url(job: dict) -> str:
     return "/plan/" + urllib.parse.quote(job["id"], safe="")
 
 
+def kept_files(job: dict, suffix: str) -> list:
+    """The files the hub kept in the job's run folder with this suffix, oldest first."""
+    return sorted((hub.RUNS_DIR / job["id"]).glob(f"*-{suffix}.md"))
+
+
 def report_path(job: dict) -> Optional[Path]:
     """The job's latest review report, as the hub kept it in the run folder."""
-    reports = sorted((hub.RUNS_DIR / job["id"]).glob("*-review.md"))
+    reports = kept_files(job, "review")
     return reports[-1] if reports else None
 
 
@@ -676,45 +876,15 @@ def stamp(epoch: float) -> str:
 
 
 def command(text: str) -> str:
-    return f'<code class="cmd" title="Click to copy">{escape(text)}</code>'
+    return f'<code class="cmd" tabindex="0" title="Click to copy">{escape(text)}</code>'
 
 
-def chip(kind: str, text: str) -> str:
-    return f'<span class="status {kind}"><span class="dot"></span>{escape(text)}</span>'
+def chip(kind: str, text: str, classes: str = "") -> str:
+    return f'<span class="chip {kind}{" " + classes if classes else ""}"><span class="dot"></span>{escape(text)}</span>'
 
 
-def job_stage(job: dict) -> str:
-    return STAGE_OF_STATE[job["waiting"]["from"] if job["state"] == hub.WAITING else job["state"]]
-
-
-def job_needs(job: dict) -> Optional[tuple]:
-    """What the job needs from the user, as (kind, text, command), or None."""
-    hold, waiting = job["hold"], job["waiting"]
-    if hold and hold["kind"] == "decision":
-        questions = " ".join(hub.question_text(number, question) for number, question in enumerate(hold["questions"], 1))
-        return "warning", questions, f"decide {job['id']} <answer>"
-    if hold:
-        return "critical", f"blocked on {hold['on']}: {hold['detail']}", f"go {job['id']}"
-    if waiting:
-        return "warning", waiting["reason"], f"go {job['id']}"
-    if job["state"] == hub.DONE:
-        return "good", f"PR #{job['pr']['number']} is ready and approved", f"merge {job['id']}"
-    return None
-
-
-def needs_box(job: dict, needs: tuple) -> str:
-    kind, text, typed = needs
-    how = "Pick your answer from the menu in the control session, or type" if kind == "warning" and job["hold"] else "Type"
-    anchor = f"job-{job['id']}"
-    notice = (
-        f'data-need="{escape(job["id"])}:{kind}:{zlib.crc32(text.encode())}" data-job="{escape(anchor)}" '
-        f'data-title="{escape(NEEDS_TITLES[kind])}: {escape(job["id"])}" data-body="{escape(hub.one_line(text, NOTICE_CHARS))}"'
-    )
-    return (
-        f'<div class="needs {kind}" {notice}><p><strong>{NEEDS_TITLES[kind]}</strong>'
-        f' · <a href="#{escape(anchor)}">{escape(job["id"])}</a></p><p>{escape(text)}</p>'
-        f'<p class="muted">{how} {command(typed)} in the control session.</p></div>'
-    )
+def counted(number: int, noun: str) -> str:
+    return f"{number} {noun}" + ("" if number == 1 else "s")
 
 
 def modified(path: Path) -> float:
@@ -728,34 +898,144 @@ def changed_since(epoch: float, paths) -> bool:
     return any(modified(path) > epoch for path in paths)
 
 
-def header_chips(state: dict) -> str:
-    running, age = hub.running_pid(hub.PID_PATH, "hub.py"), hub.heartbeat_age()
-    if not running:
-        chips = [chip("critical", "hub stopped: run /hub in the control session")]
-    elif age is not None and age > hub.STALE_SECONDS:
-        chips = [chip("warning", f"hub silent for {hub.minutes(age)}")]
-    else:
-        chips = [chip("good", "hub running")]
-    if running and changed_since(modified(hub.PID_PATH), [HUB_CODE]):
-        chips.append(chip("warning", "the hub runs an older hub.py: stop it, then run /hub"))
-    if changed_since(STARTED, BOARD_CODE):
-        chips.append(chip("warning", "the board runs older code: run /hub board"))
-    if state["paused"]:
-        chips.append(chip("warning", "hub paused: type go to resume"))
-    if time.time() < state["limit_until"]:
-        chips.append(chip("warning", f"usage limit until {hub.clock(state['limit_until'])}"))
-    watching = hub.running_pid(REVIEW_WATCH_HOME / "poll.pid", "poll.py")
-    chips.append(chip("good", "review-watch running") if watching else chip("idle", "review-watch not running"))
-    if INDEX_STATUS["error"]:
-        chips.append(chip("critical", f"history index: {INDEX_STATUS['error']}"))
-    return f'<div class="chips">{"".join(chips)}</div>'
+def is_finished(job: dict) -> bool:
+    return job["state"] == hub.MERGED
+
+
+def job_stage(job: dict) -> str:
+    """The stage the job stands on; a finished job stands on its last one."""
+    if is_finished(job):
+        return STAGES[-1][0]
+    return STAGE_OF_STATE[job["waiting"]["from"] if job["state"] == hub.WAITING else job["state"]]
+
+
+def clears_itself(job: dict) -> bool:
+    """True for a block the hub lifts without the user: a usage limit, Docker, or the first network failure."""
+    hold = job["hold"]
+    if not hold or hold["kind"] != "blocked":
+        return False
+    return hold["on"] in SELF_CLEARING_BLOCKS or (hold["on"] == "network" and not job["network_retried"])
+
+
+def job_needs(job: dict) -> Optional[tuple]:
+    """What the job needs from the user, as (kind, text, command), or None. A block that clears itself needs nothing."""
+    hold, waiting = job["hold"], job["waiting"]
+    if hold and hold["kind"] == "decision":
+        questions = " ".join(hub.question_text(number, question) for number, question in enumerate(hold["questions"], 1))
+        return "attention", questions, f"decide {job['id']} <answer>"
+    if hold and not clears_itself(job):
+        return "attention", f"blocked on {hold['on']}: {hold['detail']}", f"go {job['id']}"
+    if waiting:
+        return "error", waiting["reason"], f"go {job['id']}"
+    if job["state"] == hub.DONE:
+        return "good", f"PR #{job['pr']['number']} is ready and approved", f"merge {job['id']}"
+    return None
+
+
+def job_status(job: dict) -> tuple:
+    """The job's state as (kind, label): the kind picks the colour, the label says it in words."""
+    hold = job["hold"]
+    if is_finished(job):
+        return "idle", "Merged or closed"
+    if job["spoke"]:
+        return "running", f"Running: {job['spoke']['role']}"
+    if hold and hold["kind"] == "decision":
+        return "attention", "Decision required"
+    if hold:
+        return "attention", f"Blocked: {hold['on'].replace('_', ' ')}"
+    if job["waiting"]:
+        return "error", "Intervention required"
+    if job["paused"]:
+        return "idle", "Paused"
+    if job["state"] == hub.PR_OPEN:
+        return "github", "On GitHub"
+    if job["state"] == hub.READY:
+        return "approval", "Awaiting approval"
+    if job["state"] == hub.DONE:
+        return "good", "Ready to merge"
+    if job["next_run"]:
+        return "idle", f"Next: {job['next_run']['role']}"
+    return "idle", "Queued"
+
+
+def job_wait(job: dict) -> str:
+    """One short line on what the job does or waits for, for its row in the list."""
+    hold, waiting, spoke = job["hold"], job["waiting"], job["spoke"]
+    if is_finished(job):
+        return f"started {stamp(job['created'])}"
+    if spoke:
+        return hub.minutes(hub.now() - spoke["started"])
+    if hold and hold["kind"] == "decision":
+        return counted(len(hold["questions"]), "question")
+    if hold:
+        return hub.one_line(hold["detail"], ROW_CHARS)
+    if waiting:
+        return hub.one_line(waiting["reason"], ROW_CHARS)
+    if job["state"] in hub.ON_GITHUB:
+        return first_wait(job["pr"].get("waiting_on") or [])
+    return "waits for the checkout" if job["next_run"] else ""
+
+
+def first_wait(waits: list) -> str:
+    if not waits:
+        return ""
+    return hub.one_line(waits[0], ROW_CHARS) + (f" +{len(waits) - 1}" if len(waits) > 1 else "")
+
+
+def job_group(job: dict) -> str:
+    """The one group the job is listed under: what needs the user comes before what runs, then GitHub, then the rest."""
+    if is_finished(job):
+        return "history"
+    if job_needs(job):
+        return "needs"
+    if job["spoke"]:
+        return "running"
+    return "github" if job["state"] in hub.ON_GITHUB else "queued"
+
+
+def needs_user(job: dict) -> bool:
+    needs = job_needs(job)
+    return bool(needs) and needs[0] != "good"
+
+
+LIST_FILTERS = {
+    "all": lambda job: not is_finished(job),
+    "active": lambda job: job_group(job) in ("needs", "running", "queued"),
+    "working": lambda job: bool(job["spoke"]),
+    "needs": needs_user,
+    "github": lambda job: job["state"] in hub.ON_GITHUB,
+    "history": is_finished,
+}
+
+
+def listed_jobs(state: dict, show: str) -> list:
+    """The jobs the list shows, in the order it shows them: by group, then the hub's order; finished jobs newest first."""
+    finished = sorted(filter(is_finished, state["jobs"].values()), key=lambda job: job["created"], reverse=True)[:DONE_JOBS]
+    order = [key for key, _ in GROUPS]
+    jobs = sorted(hub.ordered_jobs(state), key=lambda job: order.index(job_group(job))) + finished
+    return [job for job in jobs if LIST_FILTERS[show](job)]
+
+
+def selected_job(state: dict, view: View, listed: list) -> tuple:
+    """The job the detail pane shows and a note when it is not the one the URL names: (job or None, note)."""
+    if view.job in state["jobs"]:
+        return state["jobs"][view.job], ""
+    fallback = (listed or listed_jobs(state, "all") or listed_jobs(state, "history") or [None])[0]
+    if not view.job:
+        return fallback, ""
+    return fallback, f"{view.job} is not on the board" + (f": showing {fallback['id']} instead." if fallback else ".")
+
+
+def job_runs(job: dict) -> list:
+    """The job's finished spoke runs, oldest first, as the hub recorded them in runs.jsonl."""
+    lines = hub.read_text(str(hub.RUNS_DIR / job["id"] / "runs.jsonl")).splitlines()
+    return [run for run in map(hub.session_output, lines) if run]
 
 
 def role_seconds(job: dict) -> dict:
-    """How long each role has worked on the job: its finished runs in runs.jsonl plus the running spoke."""
+    """How long each role has worked on the job: its finished runs plus the running spoke."""
     seconds = {}
-    runs = hub.read_text(str(hub.RUNS_DIR / job["id"] / "runs.jsonl")).splitlines()
-    for run in filter(None, map(hub.session_output, runs)):
+    for run in job_runs(job):
         seconds[run["role"]] = seconds.get(run["role"], 0) + run["ended"] - run["started"]
     if job["spoke"]:
         role = job["spoke"]["role"]
@@ -769,7 +1049,7 @@ def job_round(job: dict) -> Optional[tuple]:
     A job with a PR that is developing again is still at its PR; one the reviewer sent back is still in review.
     """
     stage = job_stage(job)
-    if stage not in dict(ROUND_STEPS):
+    if is_finished(job) or stage not in dict(ROUND_STEPS):
         return None
     if job["pr"]:
         return "pr", f"Fixing PR feedback, round {job['rounds']['pr']}"
@@ -786,7 +1066,7 @@ def round_reason(job: dict, anchor: str, events: list) -> str:
     return next((match[1] for match in found if match), "feedback on the PR")
 
 
-def round_track(job: dict, needs: Optional[tuple], events: list) -> str:
+def round_track(job: dict, events: list) -> str:
     """The steps of the current round, shown under the stage the job returns to."""
     current = job_round(job)
     if not current:
@@ -797,133 +1077,391 @@ def round_track(job: dict, needs: Optional[tuple], events: list) -> str:
     if job["next_run"] and job["next_run"]["role"] == hub.PUBLISH:
         position = len(steps) - 1
     kinds = ("done" if index < position else "todo" if index > position else "current" for index in range(len(steps)))
-    path = " › ".join(f'<span class="{kind}">{name}</span>' for kind, (_, name) in zip(kinds, steps))
+    path = "".join(f'<span class="{kind}">{name}</span>' for kind, (_, name) in zip(kinds, steps))
     reason = escape(round_reason(job, anchor, events))
-    return f'<p class="round"><strong>{label}</strong> · {reason} · <span class="path">{path}</span></p>'
+    return f'<div class="round"><p><strong>{label}</strong> · {reason}</p><div class="roundsteps">{path}</div></div>'
 
 
-def stepper(job: dict, needs: Optional[tuple], events: list) -> str:
-    """The job's stages as a row; a stage with events is a button that filters the history to that stage."""
+def job_outcome(events: list) -> str:
+    """How a finished job ended, as the hub's last `finished` event says it; empty when the event is gone."""
+    found = (FINISHED_EVENT.match(event["summary"]) for event in reversed(events))
+    return next((match[1] for match in found if match), "")
+
+
+def stage_kinds(job: dict, outcome: str = "") -> list:
+    """Each stage as done, current or todo. A job in a fix round stands on the stage it returns to; a closed PR never reached Ready."""
+    keys = [key for key, _ in STAGES]
+    if is_finished(job):
+        reached = keys.index("ready") if "closed" in outcome else len(keys)
+        return ["done" if index < reached else "todo" for index in range(len(keys))]
     current_round = job_round(job)
-    current = [key for key, _ in STAGES].index(current_round[0] if current_round else job_stage(job))
+    current = keys.index(current_round[0] if current_round else job_stage(job))
+    if job["state"] == hub.DONE:
+        return ["done"] * len(keys)
+    return ["done" if index < current else "todo" if index > current else "current" for index in range(len(keys))]
+
+
+def pipeline(job: dict, view: View, events: list) -> str:
+    """The seven stages with the minutes each role worked; a stage with events links to them in the Events tab."""
+    kind, _ = job_status(job)
     seconds = role_seconds(job)
     with_events = {stage for stage, _ in staged_events(events)}
+    marks = {"done": "✓", "current": "●", "todo": "·"}
     steps = []
-    for index, (key, label) in enumerate(STAGES):
-        if job["state"] == hub.DONE or index < current:
-            kind = "done"
-        elif index > current:
-            kind = "todo"
-        elif needs and needs[0] != "good":
-            kind = needs[0]
-        else:
-            kind = "active"
-        took = f'<span class="time">{hub.minutes(seconds[key])}</span>' if key in seconds else ""
-        inner = f'<span class="label">{label}</span>{took}'
-        body = f'<button type="button" data-show="{key}" title="Show the events of this step">{inner}</button>' if key in with_events else f"<span>{inner}</span>"
-        steps.append(f'<li class="step {kind}" data-stage="{key}">{body}</li>')
-    return f'<ol class="stepper">{"".join(steps)}</ol>'
+    for (key, label), reached in zip(STAGES, stage_kinds(job, job_outcome(events))):
+        took = hub.minutes(seconds[key]) if key in seconds else ""
+        inner = f'<span class="node"><span>{marks[reached]}</span></span><span class="label">{label}</span><span class="time">{took}</span>'
+        body = nav(job_href(view, job["id"], "events", key), inner) if key in with_events else f"<span>{inner}</span>"
+        colour = f" {kind}" if reached == "current" else ""
+        steps.append(f'<li class="step {reached}{colour}" data-stage="{key}">{body}</li>')
+    return f'<p class="eyebrow">Lifecycle</p><ol class="pipeline">{"".join(steps)}</ol>'
 
 
-def job_meta(job: dict) -> str:
-    parts = [escape(job["repo"]), escape(job["branch"]), f'<a href="{plan_url(job)}" target="_blank">plan</a>']
-    if report_path(job):
-        parts.append(report_link(job))
-    if job["pr"]:
-        parts.append(f'<a href="{escape(job["pr"]["url"])}">PR #{job["pr"]["number"]}</a>')
-    parts.append(f"started {stamp(job['created'])}")
-    parts += [counted(job["rounds"][key], f"{name} fix round") for key, name in (("review", "review"), ("pr", "PR")) if job["rounds"][key]]
-    if job["paused"]:
-        parts.append(f"paused: {command('go ' + job['id'])} resumes")
-    return f'<p class="meta">{" · ".join(parts)}</p>'
-
-
-def job_activity(job: dict) -> str:
-    spoke = job["spoke"]
-    if spoke:
-        message = hub.latest_progress(spoke["session_id"], MESSAGE_CHARS)
-        line = f'<p class="now">The <strong>{escape(spoke["role"])}</strong> has been working for {hub.minutes(hub.now() - spoke["started"])}</p>'
-        return line + (f'<p class="quote">{escape(message)}</p>' if message else "")
-    if job["next_run"]:
-        return f'<p class="now muted">Next: the {escape(job["next_run"]["role"])}, once the checkout is free.</p>'
-    if job["state"] in hub.ON_GITHUB:
-        return pr_activity(job)
-    return ""
-
-
-def pr_activity(job: dict) -> str:
-    """What the PR waits on, as the hub's last poll of GitHub found it."""
-    waits = job["pr"].get("waiting_on") or []
-    lead = {
-        hub.PR_OPEN: "On GitHub",
-        hub.READY: "Ready: green build, no open review-bot thread, branch updated",
-        hub.DONE: "Ready and approved",
-    }[job["state"]]
-    waiting = f'. Waiting on:</p><ul class="waits">{"".join(f"<li>{escape(wait)}</li>" for wait in waits)}</ul>' if waits else ".</p>"
-    note = f'<p class="now muted">{escape(job["pr"]["note"])}.</p>' if job["pr"].get("note") else ""
-    return f'<p class="now muted">{lead}{waiting}{note}'
-
-
-def job_history(events: list) -> str:
-    """The job's events, oldest first: the first HISTORY_HEAD and the last HISTORY_TAIL show, the rest on request.
-
-    Each event carries its stage, so the page can show one step's events when that step is clicked.
-    """
-    if not events:
+def mini_lifecycle(job: dict) -> str:
+    if is_finished(job):
         return ""
-    hidden = range(HISTORY_HEAD, len(events) - HISTORY_TAIL)
-    items = []
-    for index, (stage, event) in enumerate(staged_events(events)):
-        if hidden and index == hidden.start:
-            items.append(f'<li class="gap"><button type="button" data-show="all">… {counted(len(hidden), "more event")}: show all</button></li>')
-        fold = " middle" if index in hidden else ""
-        items.append(f'<li class="event{fold}" data-stage="{stage}"><time>{stamp(event["at"])}</time><span>{escape(event["summary"])}</span></li>')
-    reset = '<button type="button" class="reset" data-show="">back to the first and last events</button>'
-    return f'<div class="history"><p class="history-title">History{reset}</p><ol class="events">{"".join(items)}</ol></div>'
+    kind, _ = job_status(job)
+    segments = "".join(f'<i class="{reached}"></i>' for reached in stage_kinds(job))
+    return f'<span class="mini {kind}">{segments}</span>'
 
 
-def job_tldr(job: dict) -> str:
-    """Why the change exists and what it does, as the documenter wrote it; the page script draws the diagram."""
-    tldr = job.get("tldr")
-    if not tldr:
-        return ""
-    diagram = f'<div class="diagram" data-source="{escape(tldr["diagram"])}"></div>' if tldr["diagram"] else ""
-    return f'<div class="tldr"><p><strong>Why</strong> {escape(tldr["motivation"])}</p><p><strong>Fix</strong> {escape(tldr["fix"])}</p>{diagram}</div>'
+def job_row(job: dict, view: View, selected: Optional[dict]) -> str:
+    kind, label = job_status(job)
+    chosen = bool(selected) and selected["id"] == job["id"] and not view.query and not view.panel
+    wait = job_wait(job)
+    body = (
+        f'<span class="ident"><span class="dot {kind}"></span>{escape(job["id"])} · {escape(job["repo"])}</span>'
+        f'<span class="name">{escape(job["title"])}</span>'
+        f'<span class="line"><span class="state {kind}">{escape(label)}</span><span class="why" title="{escape(wait)}">{escape(wait)}</span></span>'
+        f"{mini_lifecycle(job)}"
+    )
+    return nav(job_href(view, job["id"]), body, "job selected" if chosen else "job", chosen, f"row-{job['id']}")
 
 
-def job_card(job: dict, events: list) -> str:
-    needs = job_needs(job)
-    title = f'<h3><span class="id">{escape(job["id"])}</span>{escape(job["title"])}</h3>'
+def review_watch_status() -> tuple:
+    """Review-watch's state as (kind, short label, sentence); it is a separate tool, so the board only reads its files."""
+    state_path = REVIEW_WATCH_HOME / "state.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    if not hub.running_pid(REVIEW_WATCH_HOME / "poll.pid", "poll.py"):
+        return "idle", "off", "not running: type /review-watch in the control session"
+    if time.time() < state.get("paused_until", 0):
+        return "attention", "paused", f"paused until {hub.clock(state['paused_until'])}"
+    return "good", "running", "watching for review requests every 10 minutes"
+
+
+def list_region(state: dict, view: View, listed: list, selected: Optional[dict]) -> str:
+    open_jobs = hub.ordered_jobs(state)
+    tabs = "".join(nav(href(view, show=key), name, current=view.show == key) for key, name in LIST_TABS)
+    groups = []
+    for key, name in GROUPS:
+        rows = [job_row(job, view, selected) for job in listed if job_group(job) == key]
+        if rows:
+            groups.append(f'<section class="group group-{key}"><h3>{name} · {len(rows)}</h3>{"".join(rows)}</section>')
+    if view.show == "history":
+        empty = '<p class="empty">No merged or closed jobs yet.</p>'
+    elif not open_jobs:
+        empty = '<p class="empty">No open jobs. Plan a ticket in a planner session, then run <code>/handoff KEY</code>.</p>'
+    else:
+        empty = '<p class="empty">No job matches this filter.</p>'
+    kind, short, _ = review_watch_status()
+    watch = nav(href(View(show=view.show), panel=REVIEWS_PANEL), f'<span>Review-watch</span><span class="{kind}">{short}</span>', current=bool(view.panel))
     return (
-        f'<section class="card" id="job-{escape(job["id"])}">{title}{job_meta(job)}{job_tldr(job)}{stepper(job, needs, events)}'
-        f"{round_track(job, needs, events)}{job_activity(job)}{job_history(events)}</section>"
+        f'<div class="aside-title"><h2>Jobs</h2><span class="small">{len(open_jobs)} open</span></div>'
+        f'<div class="filters">{tabs}</div>{"".join(groups) or empty}<div class="aside-foot">{watch}</div>'
     )
 
 
-def summary_line(jobs: list) -> str:
-    running = sum(1 for job in jobs if job["spoke"])
-    waiting = sum(1 for needs in map(job_needs, jobs) if needs and needs[0] != "good")
-    on_github = sum(1 for job in jobs if job["state"] in hub.ON_GITHUB)
-    return f'<p class="muted summary">{len(jobs)} open · {running} working · {waiting} need you · {on_github} on GitHub</p>'
+def stats_region(state: dict, view: View) -> str:
+    jobs = hub.ordered_jobs(state)
+    counts = (("all", "Open"), ("working", "Working"), ("needs", "Needs you"), ("github", "On GitHub"))
+    return "".join(
+        nav(href(view, show=key), f"<b>{sum(1 for job in jobs if LIST_FILTERS[key](job))}</b>{name}", f"stat stat-{key}", view.show == key)
+        for key, name in counts
+    )
 
 
-def jobs_section(connection: sqlite3.Connection, jobs: list) -> str:
-    needs = "".join(needs_box(job, job_needs(job)) for job in jobs if job_needs(job))
-    cards = "".join(job_card(job, job_events(connection, job["id"])) for job in jobs)
-    empty = '<div class="panel empty">No open jobs. Plan a ticket in a planner session, then run <code>/handoff KEY</code>.</div>'
-    return f"{needs}<h2>Jobs</h2>{cards or empty}"
+def hub_health() -> tuple:
+    running, age = hub.running_pid(hub.PID_PATH, "hub.py"), hub.heartbeat_age()
+    if not running:
+        return "error", "Hub stopped: run /hub in the control session"
+    if age is not None and age > hub.STALE_SECONDS:
+        return "attention", f"Hub silent for {hub.minutes(age)}"
+    return "good", "Hub running"
 
 
-def review_watch_section(connection: sqlite3.Connection) -> str:
+def health_region() -> str:
+    """The header's right side: the hub, review-watch, the browser-notification switch and the time of this render."""
+    watch_kind, watch_short, _ = review_watch_status()
+    notify = (
+        '<button type="button" id="notify">Notify me in the browser</button><span class="notify-on extra">notifications on</span>'
+        '<span class="notify-denied extra">notifications blocked in the browser settings</span>'
+    )
+    updated = f'<span class="extra" id="updated">updated {datetime.now():%H:%M:%S}</span>'
+    return chip(*hub_health()) + chip(watch_kind, f"Review-watch {watch_short}", "extra") + notify + updated
+
+
+def alerts_region(state: dict) -> str:
+    """Warnings that hold for the whole board: stale code, a paused hub, a usage limit, a broken history index."""
+    alerts = []
+    if hub.running_pid(hub.PID_PATH, "hub.py") and changed_since(modified(hub.PID_PATH), [HUB_CODE]):
+        alerts.append(chip("attention", "the hub runs an older hub.py: stop it, then run /hub"))
+    if changed_since(STARTED, BOARD_CODE):
+        alerts.append(chip("attention", "the board runs older code: run /hub board"))
+    if state["paused"]:
+        alerts.append(chip("attention", "hub paused: type go to resume"))
+    if time.time() < state["limit_until"]:
+        alerts.append(chip("attention", f"usage limit until {hub.clock(state['limit_until'])}"))
+    if INDEX_STATUS["error"]:
+        alerts.append(chip("error", f"history index: {INDEX_STATUS['error']}"))
+    return "".join(alerts)
+
+
+def needs_region(state: dict) -> str:
+    """One hidden element per job that needs the user; the page script turns each new one into a browser notification."""
+    marks = []
+    for job in hub.ordered_jobs(state):
+        needs = job_needs(job)
+        if needs:
+            kind, text, _ = needs
+            marks.append(
+                f'<span data-need="{escape(job["id"])}:{kind}:{zlib.crc32(text.encode())}" data-href="{job_href(View(), job["id"])}" '
+                f'data-title="{escape(NEEDS_TITLES[kind])}: {escape(job["id"])}" data-body="{escape(hub.one_line(text, NOTICE_CHARS))}"></span>'
+            )
+    return "".join(marks)
+
+
+def ask_html(job: dict, number: int, ask: dict, alone: bool) -> str:
+    """One structured question: its evidence and its options, the recommended one first; a lone question's options copy a whole command."""
+    options = sorted(ask.get("options") or [], key=lambda option: option.get("label") != ask.get("recommended"))
+    rows = []
+    for option in options:
+        label = hub.one_line(option.get("label", ""))
+        tag = '<span class="tag">Recommended</span>' if label and option.get("label") == ask.get("recommended") else ""
+        copy = command(f"decide {job['id']} {label}") if alone and label else ""
+        rows.append(f'<div class="option"><div>{tag}<strong>{escape(label)}</strong><span class="small">{escape(option.get("effect", ""))}</span></div>{copy}</div>')
+    evidence = f'<p class="small">Evidence: {escape(ask["evidence"])}</p>' if ask.get("evidence") else ""
+    return f'<p class="question">{number}. {escape(ask.get("question", ""))}</p>{evidence}{"".join(rows)}'
+
+
+def decision_body(job: dict) -> str:
+    """The questions a spoke asks. The browser sends nothing: each command is copied and typed in the control session."""
+    hold = job["hold"]
+    asks = hub.structured_asks(hold)
+    alone = len(hold["questions"]) == 1
+    if asks:
+        questions = "".join(ask_html(job, number, ask, alone) for number, ask in enumerate(asks, 1))
+    else:
+        questions = "".join(f'<p class="question">{escape(question)}</p>' for question in hold["questions"])
+    answer = "<answer>" if alone else "; ".join(f"{number}: <answer>" for number in range(1, len(hold["questions"]) + 1))
+    typed = command(f"decide {job['id']} {answer}")
+    return f'{questions}<p class="muted">Pick your answer from the menu in the control session, or type {typed} there.</p>'
+
+
+def pr_body(job: dict) -> str:
+    """What the PR waits on, as the hub's last poll of GitHub found it; nothing listed means nothing known, not all green."""
+    waits = job["pr"].get("waiting_on") or []
+    lead = {
+        hub.PR_OPEN: "The PR is open on GitHub.",
+        hub.READY: "Green build, no open review-bot thread, branch updated. It waits for an approval; it cannot merge before that.",
+        hub.DONE: f"Ready and approved. Type {command('merge ' + job['id'])} in the control session.",
+    }[job["state"]]
+    waiting = f'<p>Waiting on:</p><ul class="waits">{"".join(f"<li>{escape(wait)}</li>" for wait in waits)}</ul>' if waits else ""
+    note = f'<p class="muted">{escape(job["pr"]["note"])}.</p>' if job["pr"].get("note") else ""
+    return f"<p>{lead}</p>{waiting}{note}"
+
+
+def status_body(job: dict, events: list) -> str:
+    hold, waiting, spoke = job["hold"], job["waiting"], job["spoke"]
+    if is_finished(job):
+        return f"<p>{escape(job_outcome(events) or 'Its PR was merged or closed.')}</p>"
+    if spoke:
+        message = hub.latest_progress(spoke["session_id"], MESSAGE_CHARS)
+        line = f'<p>The <strong>{escape(spoke["role"])}</strong> has been working for {hub.minutes(hub.now() - spoke["started"])}.</p>'
+        return line + (f'<p class="quote">{escape(message)}</p>' if message else "")
+    if hold and hold["kind"] == "decision":
+        return decision_body(job)
+    if hold:
+        plan = "" if clears_itself(job) else f'<p class="muted">Fix it, then type {command("go " + job["id"])} in the control session.</p>'
+        waits = f"<p>{escape(hub.block_plan(job, hold))}</p>" if clears_itself(job) else ""
+        return f"<p>{escape(hold['detail'])}</p>{waits}{plan}"
+    if waiting:
+        effect = escape(hub.go_effect(waiting["next_run"]))
+        commands = f'{command("go " + job["id"])} {effect}; {command("requeue " + job["id"])} starts over'
+        return f'<p>{escape(waiting["reason"])}</p><p class="muted">In the control session: {commands}.</p>'
+    if job["state"] in hub.ON_GITHUB:
+        return pr_body(job)
+    if job["next_run"]:
+        return f'<p class="muted">Next: the {escape(job["next_run"]["role"])}, once the checkout is free.</p>'
+    return '<p class="muted">It starts when the hub has a free checkout for its repo.</p>'
+
+
+def status_panel(job: dict, events: list) -> str:
+    kind, label = job_status(job)
+    paused = f'<p class="muted">Paused: {command("go " + job["id"])} resumes it.</p>' if job["paused"] else ""
+    return f'<div class="status {kind}"><p class="lead {kind}"><span class="dot"></span><span>{escape(label)}</span></p>{status_body(job, events)}{paused}</div>'
+
+
+def job_head(job: dict) -> str:
+    parts = [f"started {stamp(job['created'])}"]
+    parts += [counted(job["rounds"][key], f"{name} fix round") for key, name in (("review", "review"), ("pr", "PR")) if job["rounds"][key]]
+    parts.append(f"branch <code>{escape(job['branch'])}</code>")
+    parts.append(f'<a href="{plan_url(job)}" target="_blank">plan</a>')
+    if report_path(job):
+        parts.append(report_link(job))
+    pr = f'<a class="button" href="{escape(job["pr"]["url"])}">PR #{job["pr"]["number"]} ↗</a>' if job["pr"] else ""
+    return (
+        f'<div class="topline"><div><p class="eyebrow">{escape(job["id"])} / {escape(job["repo"])}</p>'
+        f'<h1>{escape(job["title"])}</h1><p class="meta">{" · ".join(parts)}</p></div>{pr}</div>'
+    )
+
+
+def event_rows(events: list, notices: set) -> str:
+    rows = []
+    for stage, event in events:
+        noticed = event["source"] in notices
+        kind = "notice" if noticed else "event"
+        rows.append(
+            f'<li class="{kind}" data-stage="{stage}"><span class="dot" title="{kind}"></span>'
+            f'<time>{stamp(event["at"])}</time><span class="text">{escape(event["summary"])}</span></li>'
+        )
+    return f'<ol class="events">{"".join(rows)}</ol>'
+
+
+def notice_sources() -> set:
+    """The history keys of the events.log lines that are notices; a line the log no longer holds counts as an ordinary event."""
+    if not hub.EVENTS_PATH.exists():
+        return set()
+    sources, position = set(), 0
+    for raw in hub.EVENTS_PATH.read_bytes().splitlines(keepends=True):
+        match = EVENT_LINE.match(raw.decode(errors="replace").rstrip("\n"))
+        if match and match[2] == hub.NOTICE:
+            sources.add(f"event:{match[1]}:{position}")
+        position += len(raw)
+    return sources
+
+
+def overview_pane(job: dict, view: View, events: list) -> str:
+    """Why the change exists and what it does, as the documenter wrote it, then the latest events."""
+    tldr = job.get("tldr")
+    if tldr:
+        summary = f'<div class="summary"><b>Why</b><span>{escape(tldr["motivation"])}</span><b>Fix</b><span>{escape(tldr["fix"])}</span></div>'
+        diagram = (
+            f'<details id="diagram-{escape(job["id"])}"><summary>Implementation diagram</summary>'
+            f'<div class="diagram" data-source="{escape(tldr["diagram"])}"></div></details>'
+            if tldr["diagram"]
+            else ""
+        )
+    else:
+        summary, diagram = '<p class="empty">No summary yet: the documenter writes it when it finishes.</p>', ""
+    latest = list(reversed(staged_events(events)))[:RECENT_EVENTS]
+    all_events = nav(job_href(view, job["id"], "events"), f"All {counted(len(events), 'event')}")
+    activity = event_rows(latest, notice_sources()) if latest else '<p class="empty">No events yet.</p>'
+    return f'<h2>Change summary</h2>{summary}{diagram}<div class="pane-head"><h2>Recent activity</h2>{all_events}</div>{activity}'
+
+
+def plan_pane(job: dict) -> str:
+    text = plan_text(job)
+    link = f'<a href="{plan_url(job)}" target="_blank">open on its own page</a>'
+    if not text.strip():
+        return f'<h2>Plan</h2><p class="empty">The plan file {escape(job["plan"])} is gone.</p>'
+    return f'<div class="pane-head"><h2>Approved plan</h2>{link}</div><article class="plan">{markdown_html(text)}</article>'
+
+
+def kept_article(path: Path) -> str:
+    return f'<article class="plan">{markdown_html(path.read_text(errors="replace"))}</article>'
+
+
+def review_pane(job: dict) -> str:
+    """The review reports and the drafted PR replies the hub kept in the run folder: the latest open, the earlier ones folded."""
+    reports, replies = kept_files(job, "review"), kept_files(job, "replies")
+    if not reports and not replies:
+        return '<h2>Review</h2><p class="empty">No review report yet: the reviewer writes one when it finishes.</p>'
+    parts = []
+    if reports:
+        parts.append(f'<div class="pane-head"><h2>Latest review report</h2>{report_link(job)}</div><p class="small">{escape(reports[-1])}</p>{kept_article(reports[-1])}')
+    for path in reversed(reports[:-1]):
+        parts.append(f'<details id="kept-{escape(job["id"])}-{escape(path.stem)}"><summary>Earlier report {escape(path.name)}</summary>{kept_article(path)}</details>')
+    if replies:
+        parts.append("<h2>Drafted PR replies</h2>")
+    for path in reversed(replies):
+        parts.append(f'<details id="kept-{escape(job["id"])}-{escape(path.stem)}"><summary>{escape(path)}</summary>{kept_article(path)}</details>')
+    return "".join(parts)
+
+
+def entry_link(connection: sqlite3.Connection, source: str, text: str) -> str:
+    row = connection.execute("SELECT id FROM entries WHERE source = ?", (source,)).fetchone()
+    return f'<a href="/entry/{row["id"]}" target="_blank">{escape(text)}</a>' if row else ""
+
+
+def run_row(connection: sqlite3.Connection, run: dict) -> str:
+    models = ", ".join(sorted(run.get("model_usage") or {})) or "—"
+    outcome = escape(run["status"]) + (" · resumed session" if run.get("resumed") else "")
+    links = filter(None, (entry_link(connection, f"run:{run['job']}:{run['seq']}", "result"), entry_link(connection, f"session:{run['session_id']}", "session")))
+    summary = f'<span class="small">{escape(hub.one_line(run.get("summary", ""), SUMMARY_CHARS))}</span>'
+    return (
+        f'<tr><td class="mono">{run["seq"]}</td><td>{escape(run["role"])}</td><td>{escape(models)}</td><td class="mono">{stamp(run["started"])}</td>'
+        f'<td class="mono">{hub.minutes(run["ended"] - run["started"])}</td><td>{outcome}<br>{summary}</td><td>{" · ".join(links)}</td></tr>'
+    )
+
+
+def runs_pane(connection: sqlite3.Connection, job: dict) -> str:
+    """Every spoke run of the job, oldest first, and the time each role worked. It shows no costs."""
+    rows = [run_row(connection, run) for run in job_runs(job)]
+    spoke = job["spoke"]
+    if spoke:
+        rows.append(
+            f'<tr><td class="mono">{spoke["seq"]}</td><td>{escape(spoke["role"])}</td><td>—</td><td class="mono">{stamp(spoke["started"])}</td>'
+            f'<td class="mono">{hub.minutes(hub.now() - spoke["started"])}</td><td class="running">running</td><td></td></tr>'
+        )
+    if not rows:
+        return '<h2>Runs</h2><p class="empty">No spoke has run yet.</p>'
+    seconds = role_seconds(job)
+    totals = " · ".join(f"{label} {hub.minutes(seconds[key])}" for key, label in ROUND_STEPS if key in seconds)
+    head = "<tr><th>#</th><th>Role</th><th>Model</th><th>Started</th><th>Duration</th><th>Outcome</th><th>History</th></tr>"
+    return f'<h2>Runs</h2><p class="muted">Time worked: {totals}</p><div class="scroll"><table><thead>{head}</thead><tbody>{"".join(rows)}</tbody></table></div>'
+
+
+def events_pane(job: dict, view: View, events: list) -> str:
+    """The job's whole history, oldest first, as the log has it; a notice is one the control session showed."""
+    staged = staged_events(events)
+    if not staged:
+        return '<h2>Events</h2><p class="empty">No events yet.</p>'
+    present = {stage for stage, _ in staged}
+    filters = nav(job_href(view, job["id"], "events"), "All", current=not view.stage) + "".join(
+        nav(job_href(view, job["id"], "events", key), label, current=view.stage == key) for key, label in STAGES if key in present
+    )
+    shown = [(stage, event) for stage, event in staged if not view.stage or stage == view.stage]
+    count = f'<span class="small">{counted(len(shown), "event")} · bold with a filled dot is a notice</span>'
+    body = event_rows(shown, notice_sources()) if shown else '<p class="empty">No events in this stage.</p>'
+    return f'<div class="pane-head"><h2>Events</h2>{count}</div><div class="stagefilter">{filters}</div>{body}'
+
+
+def tab_pane(connection: sqlite3.Connection, job: dict, view: View, events: list) -> str:
+    if view.tab == "plan":
+        return plan_pane(job)
+    if view.tab == "review":
+        return review_pane(job)
+    if view.tab == "runs":
+        return runs_pane(connection, job)
+    if view.tab == "events":
+        return events_pane(job, view, events)
+    return overview_pane(job, view, events)
+
+
+def job_detail(connection: sqlite3.Connection, job: dict, view: View) -> str:
+    events = job_events(connection, job["id"])
+    tabs = "".join(nav(job_href(view, job["id"], key), name, current=view.tab == key, element_id=f"tab-{key}") for key, name in TABS)
+    return (
+        f"{job_head(job)}{status_panel(job, events)}{pipeline(job, view, events)}{round_track(job, events)}"
+        f'<nav class="tabs" aria-label="Job details">{tabs}</nav><section class="pane">{tab_pane(connection, job, view, events)}</section>'
+    )
+
+
+def reviews_detail(connection: sqlite3.Connection) -> str:
+    """Review-watch's queue and today's reviews. Review-watch is a separate tool: the board reads its files and changes nothing."""
     state_path = REVIEW_WATCH_HOME / "state.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
-    running = hub.running_pid(REVIEW_WATCH_HOME / "poll.pid", "poll.py")
-    if not running:
-        status = chip("idle", "not running: type /review-watch in the control session")
-    elif time.time() < state.get("paused_until", 0):
-        status = chip("warning", f"paused until {hub.clock(state['paused_until'])}")
-    else:
-        status = chip("good", "watching for review requests every 10 minutes")
+    kind, _, sentence = review_watch_status()
     queue = list(state.get("queue", {}))
     queued = "".join(f'<div class="row"><span class="kind">queued</span><a href="{escape(url)}">{escape(url)}</a></div>' for url in queue)
     midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -933,30 +1471,15 @@ def review_watch_section(connection: sqlite3.Connection) -> str:
         for row in reviews_since(connection, midnight)
     )
     body = queued + reviews or '<div class="empty">No reviews today yet.</div>'
-    return f'<h2>Review-watch</h2><div class="chips">{status}</div><div class="panel">{body}</div>'
-
-
-def merged_section(state: dict) -> str:
-    done = sorted((job for job in state["jobs"].values() if job["state"] == hub.MERGED), key=lambda job: job["created"], reverse=True)
-    if not done:
-        return ""
-    rows = "".join(
-        f'<div class="row"><div>{escape(job["id"])} · {escape(job["title"])}'
-        + f' · <a href="{plan_url(job)}" target="_blank">plan</a>'
-        + (f" · {report_link(job)}" if report_path(job) else "")
-        + (f' · <a href="{escape(job["pr"]["url"])}">PR #{job["pr"]["number"]}</a>' if job["pr"] else "")
-        + f"{job_tldr(job)}</div></div>"
-        for job in done[:DONE_JOBS]
+    return (
+        f'<p class="eyebrow">Review-watch</p><div class="topline"><h1>Reviews of other people\'s PRs</h1></div>'
+        f'<div class="status {kind}"><p class="lead {kind}"><span class="dot"></span><span>Review-watch {escape(sentence)}</span></p>'
+        f'<p class="muted">Earlier reviews are in the search.</p></div><div class="panel">{body}</div>'
     )
-    return f'<h2>Merged or closed</h2><div class="panel">{rows}</div>'
 
 
 def highlighted(snippet: str) -> str:
     return escape(snippet).replace("\x02", "<mark>").replace("\x03", "</mark>")
-
-
-def counted(number: int, noun: str) -> str:
-    return f"{number} {noun}" + ("" if number == 1 else "s")
 
 
 def search_groups(connection: sqlite3.Connection, text: str) -> list:
@@ -974,8 +1497,7 @@ def job_heading(connection: sqlite3.Connection, state: dict, job_id: str) -> str
     links = [escape(entry["summary"])]
     if job_id in state["jobs"]:
         job = state["jobs"][job_id]
-        if job["state"] != hub.MERGED:
-            links.append(f'<a href="/#job-{escape(job_id)}">card</a>')
+        links.append(nav(job_href(View(), job_id), "open"))
         links.append(f'<a href="{plan_url(job)}" target="_blank">plan</a>')
         if report_path(job):
             links.append(report_link(job))
@@ -1000,46 +1522,64 @@ def group_html(connection: sqlite3.Connection, state: dict, rows: list) -> str:
         for row in rows[:GROUP_MATCHES]
     )
     more = f'<p class="muted">and {len(rows) - GROUP_MATCHES} more matches</p>' if len(rows) > GROUP_MATCHES else ""
-    return f'<div class="group"><p>{group_heading(connection, state, rows)}</p><ol class="events">{matches}</ol>{more}</div>'
+    return f'<div class="group-match"><p>{group_heading(connection, state, rows)}</p><ol class="matches">{matches}</ol>{more}</div>'
 
 
-def results_section(connection: sqlite3.Connection, state: dict, text: str) -> str:
+def results_detail(connection: sqlite3.Connection, state: dict, text: str) -> str:
     groups = search_groups(connection, text)
+    back = nav("/", "back to the board")
     if not groups:
-        return f'<h2>Search</h2><div class="panel empty">Nothing matches “{escape(text)}”. <a href="/">Back to the board</a></div>'
+        return f'<p class="eyebrow">Search</p><div class="panel empty">Nothing matches “{escape(text)}”. {back}</div>'
     reviews = sum(1 for rows in groups if rows[0]["kind"] == "review")
     count = f"{counted(len(groups) - reviews, 'job')}, {counted(reviews, 'review')}"
     body = "".join(group_html(connection, state, rows) for rows in groups)
-    return f'<h2>Search · {count} match “{escape(text)}” · <a href="/">back to the board</a></h2><div class="panel">{body}</div>'
+    return f'<p class="eyebrow">Search · {count} match “{escape(text)}” · {back}</p><div class="panel">{body}</div>'
+
+
+def detail_region(connection: sqlite3.Connection, state: dict, view: View, job: Optional[dict], note: str) -> str:
+    back = nav(href(View(show=view.show)), "← Jobs", "back button")
+    if view.query:
+        return back + results_detail(connection, state, view.query)
+    if view.panel:
+        return back + reviews_detail(connection)
+    said = f'<p class="note">{escape(note)}</p>' if note else ""
+    if not job:
+        return f'{back}{said}<p class="empty">No job to show. Plan a ticket in a planner session, then run <code>/handoff KEY</code>.</p>'
+    return back + said + job_detail(connection, job, view)
 
 
 def document(title: str, body: str, script: str = "") -> str:
     return (
-        f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{escape(title)}</title><style>{STYLE}</style></head>'
-        f"<body><main>{body}</main>" + (f"<script>{script}</script>" if script else "") + "</body></html>"
+        f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{escape(title)}</title><style>{STYLE}</style></head>"
+        f"<body>{body}" + (f"<script>{script}</script>" if script else "") + "</body></html>"
     )
 
 
-def page(connection: sqlite3.Connection, query: str) -> str:
-    """The whole board, or the search results when there is a query. It shows no costs."""
-    state = hub.load_state()
-    jobs = hub.ordered_jobs(state)
-    if query:
-        body = results_section(connection, state, query)
-    else:
-        body = jobs_section(connection, jobs) + review_watch_section(connection) + merged_section(state)
+def top_bar(query: str, health: str) -> str:
     search_box = (
-        f'<form class="search" action="/" method="get"><input type="search" name="q" value="{escape(query)}" '
-        'placeholder="Search jobs, events, agent sessions and reviews: ABC-551, a PR URL, a word"></form>'
+        f'<form class="search" action="/" method="get"><input type="search" name="q" value="{escape(query)}" aria-label="Search the history" '
+        'placeholder="Search jobs, events, sessions and reviews: ABC-551, a PR URL, a word"></form>'
     )
-    notify = (
-        '<button type="button" id="notify">Notify me in the browser</button><span class="muted notify-on">notifications on</span>'
-        '<span class="muted notify-denied">notifications blocked in the browser settings</span>'
+    return f'<header class="top"><a class="wordmark" href="/">agentic</a>{search_box}<div class="health" data-region="health">{health}</div></header>'
+
+
+def page(connection: sqlite3.Connection, view: View = View()) -> str:
+    """The console: header, counts, the job list and the selected job, a search result or review-watch. It shows no costs."""
+    state = hub.load_state()
+    listed = listed_jobs(state, view.show)
+    job, note = selected_job(state, view, listed)
+    pane = "detail" if view.job or view.query or view.panel else "list"
+    body = (
+        f'{top_bar(view.query, health_region())}<div class="alerts" data-region="alerts">{alerts_region(state)}</div>'
+        f'<nav class="stats" data-region="stats" aria-label="Job counts">{stats_region(state, view)}</nav>'
+        f'<div class="shell" data-pane="{pane}"><aside><div data-region="list">{list_region(state, view, listed, job)}</div></aside>'
+        f'<main><div class="workspace" data-region="detail">{detail_region(connection, state, view, job, note)}</div></main></div>'
+        f'<div hidden data-region="needs">{needs_region(state)}</div>'
     )
-    header = f'<header><h1>Agent hub</h1>{search_box}{notify}<span class="muted" id="updated">updated {datetime.now():%H:%M:%S}</span></header>'
-    needing = sum(1 for job in jobs if job_needs(job))
+    needing = sum(1 for open_job in hub.ordered_jobs(state) if job_needs(open_job))
     title = f"({needing}) Agent hub" if needing else "Agent hub"
-    return document(title, f"{header}{header_chips(state)}{summary_line(jobs)}{body}", reload_script())
+    return document(title, f'<div id="app">{body}</div>', reload_script())
 
 
 def reload_script() -> str:
@@ -1049,21 +1589,26 @@ def reload_script() -> str:
 def error_page(error: Exception) -> str:
     """A page for a render that raised; it carries the reload script, so the board comes back by itself."""
     box = (
-        '<div class="needs critical"><p><strong>The board could not render</strong></p>'
+        '<div class="box"><p><strong>The board could not render</strong></p>'
         f'<p>{escape(hub.describe(error))}</p><p class="muted">It tries again every {REFRESH_SECONDS} s.</p></div>'
     )
-    return document("Agent hub", f"<header><h1>Agent hub</h1></header>{box}", reload_script())
+    return document("Agent hub", f'<div id="app">{top_bar("", "")}{box}</div>', reload_script())
+
+
+def standalone(title: str, body: str) -> str:
+    """A page that doesn't reload, so it reads like a document."""
+    return document(title, f'<div class="page">{body}</div>')
 
 
 def plan_page(job_id: str) -> Optional[str]:
-    """One job's plan on a page of its own; it doesn't reload, so it reads like a document. None for an unknown job."""
+    """One job's plan on a page of its own. None for an unknown job."""
     job = hub.load_state()["jobs"].get(job_id)
     if not job:
         return None
     text = plan_text(job)
     plan = markdown_html(text) if text.strip() else f'<p class="muted">The plan file {escape(job["plan"])} is gone.</p>'
-    back = f'<p><a href="/">Back to the board</a> · <span class="muted">{escape(job["plan"])}</span></p>'
-    return document(f"{job_id} plan", f'{back}<article class="card plan">{plan}</article>')
+    back = f'<p><a href="{job_href(View(), job_id)}">Back to the board</a> · <span class="muted">{escape(job["plan"])}</span></p>'
+    return standalone(f"{job_id} plan", f'{back}<article class="card plan">{plan}</article>')
 
 
 def report_page(job_id: str) -> Optional[str]:
@@ -1072,8 +1617,8 @@ def report_page(job_id: str) -> Optional[str]:
     path = report_path(job) if job else None
     if not path:
         return None
-    back = f'<p><a href="/">Back to the board</a> · <span class="muted">{escape(path)}</span></p>'
-    return document(f"{job_id} review report", f'{back}<article class="card plan">{markdown_html(path.read_text(errors="replace"))}</article>')
+    back = f'<p><a href="{job_href(View(), job_id)}">Back to the board</a> · <span class="muted">{escape(path)}</span></p>'
+    return standalone(f"{job_id} review report", f'{back}<article class="card plan">{markdown_html(path.read_text(errors="replace"))}</article>')
 
 
 def entry_page(connection: sqlite3.Connection, entry_id: str) -> Optional[str]:
@@ -1086,7 +1631,7 @@ def entry_page(connection: sqlite3.Connection, entry_id: str) -> Optional[str]:
         f'<p><a href="/">Back to the board</a></p><h1>{escape(row["title"])}</h1>'
         f'<p class="meta">{MATCH_KINDS[row["kind"]]} · {stamp(row["at"])}{github}</p>'
     )
-    return document(row["title"], f'{head}<article class="card"><pre class="entry">{escape(row["body"])}</pre></article>')
+    return standalone(row["title"], f'{head}<article class="card"><pre class="entry">{escape(row["body"])}</pre></article>')
 
 
 class BoardHandler(http.server.BaseHTTPRequestHandler):
@@ -1119,11 +1664,10 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
             return report_page(urllib.parse.unquote(url.path.removeprefix("/report/")))
         if url.path != "/" and not url.path.startswith("/entry/"):
             return None
-        query = urllib.parse.parse_qs(url.query).get("q", [""])[0].strip()
         connection = connect()
         try:
             if url.path == "/":
-                return page(connection, query)
+                return page(connection, view_of(url.query))
             return entry_page(connection, url.path.removeprefix("/entry/"))
         finally:
             connection.close()
