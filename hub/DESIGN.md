@@ -55,7 +55,7 @@ flowchart TB
 1. Open the control session. Start the hub. Type `/review-watch`.
 2. For each job, open a planner session: `/ticket-brief` (optional), then plan mode. When plan mode asks "Ready to code?", press Esc. Every "Yes" starts coding, and typed feedback such as "yes" reads as approval too.
 3. Run `/handoff [KEY]` in the planner or in the control session, then close the planner. `/handoff` is the approval: it writes `status: approved` into the plan header.
-4. In the control session: answer `decide` and `go`, send the drafted review-comment replies, and type `merge <id>`.
+4. In the control session: answer `decide` and `go`, answer a review comment the hub left open, and type `merge <id>`.
 
 ## Parts
 
@@ -92,7 +92,7 @@ Spoke invocations (built 2026-12-11). The hub runs each one with the spoke's rep
 - A spoke commits only when it ends with `done` or `needs_fix`. On `needs_decision` or `blocked` it leaves its work uncommitted, because the hub resumes the same session on the same tree.
 - The reviewer commits its own fixes in headless mode. It never pushes.
 - The reviewer settles everything else first and returns `needs_decision` before it runs gates and tests, so the full suite runs once, after the answers.
-- The developer drafts PR comment replies in `replies`; it never posts them.
+- The developer writes a reply in `replies` to each review comment it fixed or answered; it never posts them. When it is unsure, the comment is a question instead.
 - The planned-test check lives in `~/.claude/skills/local-review/plan-tests.md`, not in the shared `~/.claude/review-rules.md`, so hub work never changes `/review` or review-watch. It runs whenever local-review gets `--plan`, headless or not.
 
 | Status | Meaning | Hub action |
@@ -114,7 +114,7 @@ stateDiagram-v2
     reviewing --> developing: needs_fix
     reviewing --> pr_open: done, hub pushes
     pr_open --> developing: CI failure, review comment or conflict
-    pr_open --> ready: build green, review-bot threads resolved, branch updated
+    pr_open --> ready: build green, review threads resolved, branch updated
     ready --> done: approved
     done --> merged: user types merge id
     merged --> [*]
@@ -130,7 +130,7 @@ stateDiagram-v2
 ```
 
 Stage meanings on GitHub (changed 2026-12-11):
-- `ready`: the hub's part is finished. The build is green, no review-bot (cubic) thread is open, and the branch was updated onto its base.
+- `ready`: the hub's part is finished. The build is green, no review thread a reviewer started (cubic or a person other than me) is open, and the branch was updated onto its base.
 - `done`: `ready` and approved. The PR is ready to merge; `merge <id>` works only here.
 - `merged`: the PR was merged or closed. The job leaves the open list.
 
@@ -150,9 +150,9 @@ A spoke that returns `needs_decision` or `blocked` keeps its state. The hub resu
 |---|---|---|
 | CI failed | `gh run rerun --failed` once | still failing → developer with the failing log |
 | branch behind master | `git rebase origin/master`, then `git push --force-with-lease` | conflict → developer |
-| new review comment | none | developer; replies are drafts for the user (trial default) |
-| developer answered a review-bot thread | after the push, post the developer's reply on the thread and resolve it | a thread with no reply stays open, with a notice |
-| build green and no open review-bot thread | if the branch is behind its base, rebase and push once | wait for the build again |
+| new review comment | none | developer; it replies to what it fixed or answered, and asks when unsure |
+| developer answered a review comment | after the push, post the reply: on a thread, then resolve it; else as a PR comment that links to it | a thread with no reply stays open, with a notice |
+| build green and no open review thread | if the branch is behind its base, rebase and push once | wait for the build again |
 | the above, and the branch updated | event `ready: PR #n at <sha>`; job `ready` | wait for an approval |
 | `ready` and approved | event `ready to merge: PR #n at <sha>`; job `done` | wait for the user |
 | user types `merge <id>` | `gh pr merge <n> --squash --subject <title> --body-file <bullets> --match-head-commit <sha>` | delete the branch; job `merged` |
@@ -198,6 +198,7 @@ status: approved
 ## Monitoring (code, not an agent)
 
 - Spoke hangs or crashes: the hub's timeout and exit classification set `failed`.
+- Spoke hangs after its result (added 2026-12-15): `claude -p` prints the result only as it exits, and on 2026-12-15 a reviewer on Claude Code 2.1.347 stayed alive 35 minutes after it returned its result. While a spoke runs, the hub reads its session transcript. If the transcript holds this run's structured result, its turn ended and the process is still alive `EXIT_GRACE_SECONDS` (120) later, the hub stops the process and takes that result. The run records no cost; the next resume of the session counts it.
 - Hub or `poll.py` exits: Claude Code wakes the control session.
 - Hub alive but stuck: the hub writes `heartbeat` on every poll. The control session's watcher (`tail -f events.log`, re-armed every 30 minutes) also checks the heartbeat age and reports `hub silent for 10 min` when it is stale.
 - `status` shows: hub and `poll.py` alive or dead, the last heartbeat, and each job with its state, current spoke and run time.
@@ -239,14 +240,14 @@ Decisions the design left open:
 | Cost and advisor metering | On `--resume`, the envelope's `total_cost_usd` and `modelUsage` are session totals, so the hub keeps each session's totals and records each run's difference. The envelope's `usage.iterations` covers only the last turn, so the hub counts advisor calls in the session transcript under `~/.claude/projects/*/<session_id>.jsonl` (`server_tool_use` named `advisor`). |
 | One trigger per developer run | tdd-ticket takes one trigger. In the PR stage the order is conflict, then CI, then comments. The rest waits for the next poll. |
 | Rebase | Only when GitHub reports `mergeStateStatus` `BEHIND` or `DIRTY`. The repo does not require up-to-date branches, so a new master commit alone starts no rebase. |
-| Push | Every push uses `--force-with-lease=<branch>:<sha the hub last saw on origin>`. Before a fresh developer run on a PR branch, the hub fast-forwards onto commits others pushed. |
+| Push | Every push uses `--force-with-lease=<branch>:<sha the hub last saw on origin>`. Before a fresh developer run on a PR branch, the hub fast-forwards onto commits others pushed. If origin still holds the hub's last push, a local rewrite of it, such as a conflict round's rebase, is not a divergence: the next push replaces it under the lease. |
 | CI rerun | Once per failed run per head sha. A failure counts as repeated only when it completed after the rerun. |
 | Review comments | Conversation comments, review bodies and inline comments go to the developer when they come from people other than the user, or from a review bot in `REVIEW_BOTS` (cubic). Other bots do not. A bot's comment is marked `(a bot: check its claim)`, and the developer checks it against the code before it fixes anything. The hub waits until no new comment came for 5 minutes. (Changed 2026-12-11: on ABC-551 cubic's comments were the only ones, and nothing acted on them.) |
 | Approving reviews | The body of an `APPROVED` review never goes to the developer, so "LGTM" starts no run. |
-| Review-bot threads | The user decided on 2026-12-11 that the hub resolves them. The hub holds the developer's reply to each review-bot inline comment. After the push it posts the reply on the thread and resolves it, under the user's GitHub account. Replies to people stay drafts. An open review-bot thread keeps the job out of `ready`. |
-| Branch update | Once, as the last step before `ready`: when the build is green and no review-bot thread is open, the hub rebases a branch that is behind its base and waits for the build again. After that it rebases only when GitHub reports `BEHIND` or `DIRTY`. A developer round resets this. |
-| Waiting on | Every poll stores what the PR waits on in `pr.waiting_on`: failed or running checks, open review-bot threads, commits behind, the approval. `status` and the board show it. |
-| PR-stage feedback | Runs the whole chain again: developer, documenter, reviewer, push. |
+| Review comments, changed 2026-12-15 | The user decided on 2026-12-15 that a person's comment gets the same care as a review bot's. The hub holds the developer's reply to each review comment it sent, from a bot or a person. After the push it posts each reply under the user's GitHub account. A reply on a thread goes on the thread and resolves it, even a thread resolved before the push. A reply to a conversation comment or a review body goes out as a PR comment that starts `Re: <its URL>`. A thread left without a reply stays open with a `still open` notice. An open thread that a reviewer started keeps the job out of `ready`; a thread I started does not. A reply to a review bot's summary is dropped. A reply that names a comment the hub did not send is a draft for the user. A held review-bot reply stored by an older hub (`bot_comments`) carries over. |
+| Branch update | Once, as the last step before `ready`: when the build is green and no review thread is open, the hub rebases a branch that is behind its base and waits for the build again. After that it rebases only when GitHub reports `BEHIND` or `DIRTY`. A developer round resets this. |
+| Waiting on | Every poll stores what the PR waits on in `pr.waiting_on`: failed or running checks, open review threads, commits behind, the approval. `status` and the board show it. |
+| PR-stage feedback, changed 2026-12-15 | Runs developer, documenter, push. The reviewer runs only before the PR opens: on GitHub, cubic and the PR's reviewers review each push. The user decided this on 2026-12-15, because PR-stage reviews took 5 to 15 minutes and about $4 a round. |
 | Blocks | A usage limit in the envelope holds every spoke start until the reset, then resumes. A `blocked_on` that names Docker resumes when `docker info` answers. Network words get one retry after 2 minutes. Anything else waits for `go`. |
 | Leftover changes | If a spoke ends with `done` or `needs_fix` and leaves uncommitted changes, the job goes to `waiting_on_you`. |
 | Checkout | A job holds its repo's checkout from its first step until its PR opens, and while it is `waiting_on_you` mid-stage. A job with a PR takes the checkout only for a developer run or a rebase. |
@@ -270,9 +271,9 @@ Decisions the design left open:
 | Later reviews, changed 2026-12-12 | The first review of a job covers the whole branch at xhigh. The hub stores the commit each finished review ended on in `reviewed_sha`. Each later review covers only the commits since then, at the effort their size gives (`auto`). The gates and the full suite still cover the whole change. A hub rebase moves `reviewed_sha` to the rebased head; if HEAD no longer descends from it, the review covers the whole branch. `requeue` clears it. (On ABC-551 three whole-branch reviews took 96 of the 159 agent minutes.) |
 | TL;DR, added 2026-12-12 | The documenter returns `tldr` on every `done`: `motivation`, `fix` and a Mermaid `diagram` or `""`. The hub keeps the last one on the job and puts it on top of the PR body, above `## Changes`. The squash body stays the bullets only. The board shows the two sentences and draws the diagram with Mermaid, which the page loads from jsdelivr; if that fails it shows the diagram's source. |
 | Review-bot summaries, changed 2026-12-12 | A review bot's review body is its summary, such as "0 issues found". Alone it starts no developer round: the hub marks it seen. With inline comments it goes to the developer as context. |
-| Board console, changed 2026-12-12 | The page layout in the two Board rows above is replaced; the data, the routes and the refresh rule stay. A dark header holds the search, the hub and review-watch status and the time of the last render; warnings (older code, paused hub, usage limit, index error) show in a bar below it. A strip counts Open, Working, Needs you and On GitHub; a count filters the list, and the counts can overlap. The left pane lists every job once, grouped Needs you, Running, On GitHub, Queued or waiting; its History filter lists the latest 30 merged or closed jobs; a link at its foot opens review-watch's queue and today's reviews. The right pane shows the selected job: title, PR link, status panel, the seven stages with the round track, and the tabs Overview (TL;DR, diagram, latest 5 events), Plan, Review (kept reports and drafted replies), Runs (role, model, start, duration, outcome, links to the history; no costs) and Events (the whole history, filtered by stage; a notice is bold). Below 760 px the page shows the list or the job, with a back link. It follows the system's light or dark theme. |
+| Board console, changed 2026-12-12 | The page layout in the two Board rows above is replaced; the data, the routes and the refresh rule stay. A dark header holds the search, the hub and review-watch status and the time of the last render; warnings (older code, paused hub, usage limit, index error) show in a bar below it. A strip counts All, Working, Needs you and Open; a count filters the list and is the number of rows that filter lists, and the counts can overlap. The left pane lists every job once, grouped Needs you, Running, WIP, Queued or waiting, Merged or closed. Its header counts the jobs not yet merged or closed as open. Its filters are All (every job, with the latest 30 merged or closed jobs last; changed 2026-12-15, before that All left them out), Active (needs you, running, queued: the hub or I move next), Open (a PR that waits on CI, reviewers or an approval; added 2026-12-15, it replaced the label "On GitHub") and History (the latest 30 merged or closed jobs). Open, in the filters and the strip, lists exactly the WIP group, so a PR that needs me counts under Needs you only; a link at its foot opens review-watch's queue and today's reviews. The right pane shows the selected job: title, PR link, status panel, the seven stages with the round track, and the tabs Overview (TL;DR, diagram, latest 5 events), Plan, Review (kept reports and drafted replies), Runs (role, model, start, duration, outcome, links to the history; no costs) and Events (the whole history, filtered by stage; a notice is bold). Below 760 px the page shows the list or the job, with a back link. It follows the system's light or dark theme. |
 | Board URL, added 2026-12-12 | The URL holds what the page shows: `job`, `tab`, `list`, `stage` (the Events filter), `q` (search) and `view=reviews`. The page script follows a link inside the board without a reload. The refresh replaces only the regions that changed and keeps the selection, both scroll positions, open diagrams and the focus. A `job` the board doesn't know shows the first listed job and says so. |
-| Board states, changed 2026-12-12 | Labels and colours: Queued and Paused grey; Running blue; Decision required and Blocked amber; Intervention required (`waiting_on_you`) red; On GitHub slate; Awaiting approval (`ready`) indigo; Ready to merge (`done`) green. A block the hub lifts itself (usage limit, Docker, the first network failure) is not counted as needing me and sends no browser notification. A question lists its options, the recommended one first; each command is copied by a click and typed in the control session. The board takes no POST: it runs no command and queues nothing. |
+| Board states, changed 2026-12-12 | Labels and colours: Queued and Paused grey; Running blue; Decision required and Blocked amber; Intervention required (`waiting_on_you`) red; Open (`pr_open`) slate; Awaiting approval (`ready`) indigo; Ready to merge (`done`) green. A block the hub lifts itself (usage limit, Docker, the first network failure) is not counted as needing me and sends no browser notification. A question lists its options, the recommended one first; each command is copied by a click and typed in the control session. The board takes no POST: it runs no command and queues nothing. |
 | Plan format, added 2026-12-11 | `prompts/plan-format.md` describes the plan the agents need. `/handoff` stops when `## Tests`, `## Decisions` or `## Out of scope` is missing, or a `## Tests` item names no file or assertion. The developer skips plan steps that create a branch, push or open a PR. |
 
 ## Build list
@@ -292,6 +293,6 @@ Decisions the design left open:
 - Measure cost, wall time, user interventions, rounds per stage and reviewer Must-fix findings.
 - Compare with the ABC-333 baselines: `/ticket-brief` about $1.41; `/local-review` about $1.78 and 21 minutes.
 
-## Open decision
+## Decided
 
-Replies to review comments go out under the user's GitHub account. Trial default: the developer drafts replies; the user sends them.
+Replies to review comments go out under the user's GitHub account. On 2026-12-15 the user ended the trial default, where the user sent the developer's drafts: the hub now posts the replies (see Review comments).

@@ -319,12 +319,12 @@ EVENT_STAGES = (
     (re.compile(r"^(?:the )?reviewer\b|^review report"), "reviewer"),
     (re.compile(r"^ready to merge|^finished"), "done"),
     (re.compile(r"^ready:"), "ready"),
-    (re.compile(r"^(?:opened |rebased |cannot rebase )?PR #|^pushed |^replied to |^\d+ (?:review-bot thread|drafted PR repl)"), "pr"),
+    (re.compile(r"^(?:opened |rebased |cannot rebase )?PR #|^pushed |^replied to |^\d+ (?:review-bot thread|review comment|drafted PR repl)"), "pr"),
     (re.compile(r"^(?:re)?queued|^created |^developing in "), "queued"),
 )
 TABS = (("overview", "Overview"), ("plan", "Plan"), ("review", "Review"), ("runs", "Runs"), ("events", "Events"))
-LIST_TABS = (("all", "All"), ("active", "Active"), ("history", "History"))
-GROUPS = (("needs", "Needs you"), ("running", "Running"), ("github", "On GitHub"), ("queued", "Queued or waiting"), ("history", "Merged or closed"))
+LIST_TABS = (("all", "All"), ("active", "Active"), ("open", "Open"), ("history", "History"))
+GROUPS = (("needs", "Needs you"), ("running", "Running"), ("github", "WIP"), ("queued", "Queued or waiting"), ("history", "Merged or closed"))
 VIEW_PARAMS = (("job", "job"), ("tab", "tab"), ("show", "list"), ("stage", "stage"), ("query", "q"), ("panel", "view"))
 REVIEWS_PANEL = "reviews"
 
@@ -387,7 +387,7 @@ main { overflow: auto; padding: 24px 32px 56px; min-width: 0; }
 .aside-title { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 10px; }
 .aside-title h2 { font-size: 15px; font-weight: 650; }
 .filters { display: flex; gap: 2px; padding: 3px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
-.filters a { flex: 1; text-align: center; padding: 4px; border-radius: 4px; font-size: 12px; text-decoration: none; color: var(--muted); }
+.filters a { flex: 1 1 auto; text-align: center; padding: 4px 6px; border-radius: 4px; font-size: 12px; white-space: nowrap; text-decoration: none; color: var(--muted); }
 .filters a.current { background: var(--border); color: var(--ink); font-weight: 650; }
 .group { margin-top: 20px; }
 .group h3, .eyebrow { font-size: 11px; letter-spacing: .07em; text-transform: uppercase; font-weight: 650; color: var(--muted); margin-bottom: 8px; }
@@ -948,7 +948,7 @@ def job_status(job: dict) -> tuple:
     if job["paused"]:
         return "idle", "Paused"
     if job["state"] == hub.PR_OPEN:
-        return "github", "On GitHub"
+        return "github", "Open"
     if job["state"] == hub.READY:
         return "approval", "Awaiting approval"
     if job["state"] == hub.DONE:
@@ -999,11 +999,11 @@ def needs_user(job: dict) -> bool:
 
 
 LIST_FILTERS = {
-    "all": lambda job: not is_finished(job),
+    "all": lambda job: True,
     "active": lambda job: job_group(job) in ("needs", "running", "queued"),
     "working": lambda job: bool(job["spoke"]),
     "needs": needs_user,
-    "github": lambda job: job["state"] in hub.ON_GITHUB,
+    "open": lambda job: job_group(job) == "github",
     "history": is_finished,
 }
 
@@ -1172,10 +1172,10 @@ def list_region(state: dict, view: View, listed: list, selected: Optional[dict])
 
 
 def stats_region(state: dict, view: View) -> str:
-    jobs = hub.ordered_jobs(state)
-    counts = (("all", "Open"), ("working", "Working"), ("needs", "Needs you"), ("github", "On GitHub"))
+    """The strip: each count is the number of rows its filter lists."""
+    counts = (("all", "All"), ("working", "Working"), ("needs", "Needs you"), ("open", "Open"))
     return "".join(
-        nav(href(view, show=key), f"<b>{sum(1 for job in jobs if LIST_FILTERS[key](job))}</b>{name}", f"stat stat-{key}", view.show == key)
+        nav(href(view, show=key), f"<b>{len(listed_jobs(state, key))}</b>{name}", f"stat stat-{key}", view.show == key)
         for key, name in counts
     )
 
@@ -1262,7 +1262,7 @@ def pr_body(job: dict) -> str:
     waits = job["pr"].get("waiting_on") or []
     lead = {
         hub.PR_OPEN: "The PR is open on GitHub.",
-        hub.READY: "Green build, no open review-bot thread, branch updated. It waits for an approval; it cannot merge before that.",
+        hub.READY: "Green build, no open review thread, branch updated. It waits for an approval; it cannot merge before that.",
         hub.DONE: f"Ready and approved. Type {command('merge ' + job['id'])} in the control session.",
     }[job["state"]]
     waiting = f'<p>Waiting on:</p><ul class="waits">{"".join(f"<li>{escape(wait)}</li>" for wait in waits)}</ul>' if waits else ""

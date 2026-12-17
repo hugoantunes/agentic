@@ -18,7 +18,8 @@ Files under $HUB_HOME (default: this script's folder):
     heartbeat             epoch of the last tick
     hub.pid               the running loop
     runs/<job>/           per spoke run its prompt, JSON envelope and stderr; trigger files; drafted
-                          PR replies; the PR body; runs.jsonl with cost and modelUsage per run
+                          PR replies; the PR body; runs.jsonl with cost and modelUsage per run;
+                          plan.md, the plan body the job last started from
     schemas/<role>.json   the --json-schema of each role
     prompts/documenter.md the documenter's prompt; until it and its schema exist, documenting is skipped
 
@@ -29,7 +30,8 @@ Usage:
     hub.py decide ID ANSWER...
     hub.py go [ID]
     hub.py pause [ID]
-    hub.py requeue ID
+    hub.py requeue ID [REASON...]
+    hub.py plan-diff ID
     hub.py merge ID
     hub.py watch
     hub.py statusline
@@ -39,6 +41,7 @@ board.py next to this script serves the live board and the searchable history.
 
 import argparse
 import contextlib
+import difflib
 import fcntl
 import functools
 import json
@@ -110,6 +113,7 @@ COMMENT_QUIET_SECONDS = 300
 REVIEW_BOTS = frozenset({"cubic-dev-ai[bot]"})
 NETWORK_RETRY_SECONDS = 120
 KILL_GRACE_SECONDS = 10
+EXIT_GRACE_SECONDS = 120
 COMMAND_TIMEOUT_SECONDS = 600
 LOG_TAIL_CHARS = 60_000
 PLAIN_QUESTION_CHARS = 4_000
@@ -134,11 +138,13 @@ HEADER = re.compile(r"\A---\n.*?\n---\n+", re.S)
 GITHUB_REMOTE = re.compile(r"github\.com[:/](?P<slug>[\w.-]+/[\w.-]+?)(?:\.git)?/?$")
 ACTIONS_RUN = re.compile(r"/actions/runs/(\d+)")
 COMMENT_ID = re.compile(r"(\d+)\D*$")
-PR_EXTRAS = {"waiting_on": list, "updated": bool, "bot_comments": dict}
+PR_EXTRAS = {"waiting_on": list, "updated": bool, "pending_replies": dict, "retried": dict}
+RERUN_BUSY = "already running"
+COMMIT_END = "\x1e"
 THREADS_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { "
     "pullRequest(number: $number) { reviewThreads(first: 100) { nodes { id isResolved "
-    "comments(first: 50) { nodes { url author { login } } } } } } } }"
+    "comments(first: 50) { nodes { url author { __typename login } } } } } } } }"
 )
 RESOLVE_MUTATION = (
     "mutation($thread: ID!, $body: String!) { "
@@ -200,6 +206,8 @@ def last_line(text: str) -> str:
 
 
 def iso_epoch(text: Optional[str]) -> float:
+    if not text:
+        return 0.0
     with contextlib.suppress(TypeError, ValueError):
         return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
     return 0.0
@@ -360,6 +368,16 @@ def trigger_path(job: dict, name: str) -> Path:
     return run_dir(job) / f"{job['seq'] + 1:02d}-{name}"
 
 
+def plan_body(job: dict) -> str:
+    """The job's plan without the header the hub wrote."""
+    return HEADER.sub("", Path(job["plan"]).read_text(), count=1)
+
+
+def plan_copy(job: dict) -> Path:
+    """The copy of the plan body the job last started from, for `plan-diff`."""
+    return run_dir(job) / "plan.md"
+
+
 def checkout_free(state: dict, job: dict) -> bool:
     return state["checkouts"].get(job["repo_path"]) in (None, job["id"])
 
@@ -506,10 +524,64 @@ def stop_spoke(job: dict) -> None:
     PROCESSES.pop(job["id"], None)
 
 
+def result_entries(session_id: str) -> list:
+    """The session transcript's entries that can carry a structured result or end a turn, oldest first."""
+    lines = (line for transcript in CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl") for line in read_text(str(transcript)).splitlines())
+    return [session_output(line) for line in lines if '"structured_output"' in line or '"toolEndsTurn"' in line]
+
+
+def ended_turns(entries: list) -> set:
+    """The ids of the tool calls whose result ended the turn, such as the call that returns the structured result."""
+    contents = [(entry.get("message") or {}).get("content") for entry in entries if entry.get("toolEndsTurn")]
+    return {item.get("tool_use_id") for content in contents if isinstance(content, list) for item in content if isinstance(item, dict)}
+
+
+def final_result(entry: dict, ended: set, since: float) -> Optional[dict]:
+    """The entry's structured result when it is valid, its turn ended and it was written at or after `since`; else None."""
+    attachment = entry.get("attachment") or {}
+    data = attachment.get("data")
+    if attachment.get("type") != "structured_output" or attachment.get("toolUseID") not in ended:
+        return None
+    if iso_epoch(entry.get("timestamp")) < since or not isinstance(data, dict) or data.get("status") not in STATUSES:
+        return None
+    return data
+
+
+def transcript_result(spoke: dict) -> Optional[tuple]:
+    """The structured result this run recorded in its session transcript, and when; None until its turn ends.
+
+    claude -p prints the result only as it exits, so a run that hangs on its way out has it only in the transcript.
+    """
+    entries = result_entries(spoke["session_id"])
+    ended = ended_turns(entries)
+    for entry in reversed(entries):
+        data = final_result(entry, ended, spoke["started"])
+        if data:
+            return data, iso_epoch(entry["timestamp"])
+    return None
+
+
+def hung_result(job: dict) -> Optional[dict]:
+    """The result of a spoke still alive EXIT_GRACE_SECONDS after its transcript recorded it; the hub stops the spoke. Else None.
+
+    The run's cost and model usage come only with the envelope, so they stay with the session's totals for the next resume.
+    """
+    spoke = job["spoke"]
+    found = transcript_result(spoke)
+    if not found or now() - found[1] < EXIT_GRACE_SECONDS:
+        return None
+    stop_spoke(job)
+    event(job["id"], f"the {spoke['role']} returned its result but did not exit; the hub stopped it and took the result from its session transcript")
+    return {**found[0], "cost_usd": 0, "model_usage": {}}
+
+
 def spoke_result(job: dict) -> Optional[dict]:
     """The finished spoke's result, a failure once it passes its timeout, or None while it still runs."""
     spoke = job["spoke"]
     if spoke_alive(job):
+        hung = hung_result(job)
+        if hung:
+            return hung
         if now() < spoke["deadline"]:
             return None
         stop_spoke(job)
@@ -624,11 +696,14 @@ def settle(state: dict, job: dict, result: dict) -> None:
 
 
 def step_after(job: dict) -> tuple:
-    """The stage and run that follow a finished step of the job's current stage."""
-    if job["state"] == REVIEWING:
-        return REVIEWING, publish_run()
+    """The stage and run that follow a finished step of the job's current stage.
+
+    Once the PR is open, a round skips the reviewer: cubic and the PR's reviewers review it on GitHub.
+    """
     if job["state"] == DEVELOPING and documenter_ready():
         return DOCUMENTING, spoke_run("documenter")
+    if job["state"] == REVIEWING or job["pr"]:
+        return REVIEWING, publish_run()
     return REVIEWING, spoke_run("reviewer")
 
 
@@ -801,10 +876,12 @@ def plural(number: int, noun: str) -> str:
 
 
 def pr_record(job: dict) -> dict:
-    """The job's PR record, with the keys a record written by an older hub lacks."""
+    """The job's PR record, with the keys a record written by an older hub lacks; its held review-bot replies become pending replies."""
     pr = job["pr"]
     for key, make in PR_EXTRAS.items():
         pr.setdefault(key, make())
+    for url, body in pr.pop("bot_comments", {}).items():
+        pr["pending_replies"].setdefault(url, {"inline": True, "body": body})
     return pr
 
 
@@ -815,15 +892,20 @@ def comment_id(text: str) -> str:
 
 
 def keep_replies(job: dict, replies: list) -> None:
-    """Hold the replies to review-bot comments for the hub to post after the push; the rest are drafts for the user."""
-    pending = pr_record(job)["bot_comments"] if job["pr"] else {}
+    """Hold the replies to the PR's review comments for the hub to post after the push.
+
+    A reply to a review bot's summary is dropped: the summary asks for nothing. A reply to a
+    comment the hub never sent is a draft for the user.
+    """
+    pending = pr_record(job)["pending_replies"] if job["pr"] else {}
+    sent = {comment_id(key) for key in job["pr"]["seen"]} if job["pr"] else set()
     drafts = []
     for reply in replies:
         named = comment_id(reply.get("comment") or "")
         url = next((url for url in pending if comment_id(url) == named), None)
         if url:
-            pending[url] = (reply.get("body") or "").strip()
-        else:
+            pending[url]["body"] = (reply.get("body") or "").strip()
+        elif named not in sent:
             drafts.append(reply)
     if drafts:
         write_replies(job, drafts)
@@ -887,10 +969,16 @@ def switch_to_branch(job: dict) -> None:
 
 
 def take_remote_commits(job: dict) -> str:
-    """Fast-forward onto commits others pushed to the PR branch and lease the next push on that head; return what blocks it, or ""."""
+    """Fast-forward onto commits others pushed to the PR branch and lease the next push on that head; return what blocks it, or "".
+
+    Origin still at the hub's last push means nobody else pushed. The local branch can then be a
+    rewrite of that head, such as a conflict round's rebase, and the next push replaces it under the lease.
+    """
     repo, branch = job["repo_path"], job["branch"]
     git(repo, "fetch", "--quiet", "origin", branch)
     remote = git_out(repo, "rev-parse", f"refs/remotes/origin/{branch}")
+    if remote == job["pushed_sha"]:
+        return ""
     if git(repo, "merge-base", "--is-ancestor", remote, "HEAD", check=False).returncode != 0:
         if dirty(repo):
             return f"origin/{branch} has commits the local branch lacks, and {repo} has uncommitted changes"
@@ -930,14 +1018,29 @@ def push(job: dict) -> str:
     return ""
 
 
-def branch_bullets(repo: str, base: str) -> list:
-    bodies = git_out(repo, "log", "--reverse", "--format=%b", f"origin/{base}..HEAD")
-    return [line.rstrip() for line in bodies.splitlines() if line.startswith("- ")]
+def bullets(body: str) -> list:
+    return [line.rstrip() for line in body.splitlines() if line.startswith("- ")]
+
+
+def branch_bullets(job: dict) -> list:
+    """The `- ` lines of the branch's commits, leaving out those authored before a requeue that closed the PR.
+
+    The author date survives the hub's rebases; the commit date does not.
+    """
+    log = git_out(job["repo_path"], "log", "--reverse", f"--format=%at %b{COMMIT_END}", f"origin/{job['base']}..HEAD")
+    commits = (entry.strip().partition(" ") for entry in log.split(COMMIT_END) if entry.strip())
+    return [line for authored, _, body in commits if int(authored) >= replanned_at(job) for line in bullets(body)]
 
 
 def pr_bullets(job: dict) -> list:
+    """The `- ` lines of the PR's commits, leaving out those authored before a requeue that closed the previous PR."""
     commits = gh_json("pr", "view", str(job["pr"]["number"]), "--repo", job["slug"], "--json", "commits")["commits"]
-    return [line.rstrip() for commit in commits for line in (commit.get("messageBody") or "").splitlines() if line.startswith("- ")]
+    return [line for commit in commits if iso_epoch(commit.get("authoredDate")) >= replanned_at(job) for line in bullets(commit.get("messageBody") or "")]
+
+
+def replanned_at(job: dict) -> int:
+    """When a requeue last closed the job's PR because its plan changed; 0 if never."""
+    return job.get("replanned_at", 0)
 
 
 def write_body(job: dict, bullets: list, tldr: Optional[dict] = None) -> Path:
@@ -980,7 +1083,7 @@ def publish(state: dict, job: dict) -> None:
     if error:
         wait_on_you(job, f"the push failed: {error}", step)
         return
-    body = write_body(job, branch_bullets(repo, base), job.get("tldr"))
+    body = write_body(job, branch_bullets(job), job.get("tldr"))
     if job["pr"] is None:
         error = open_pr(job, body)
         if error:
@@ -989,7 +1092,7 @@ def publish(state: dict, job: dict) -> None:
     else:
         gh("pr", "edit", str(job["pr"]["number"]), "--repo", job["slug"], "--body-file", str(body), check=False)
         event(job["id"], f"pushed {job['pushed_sha'][:12]} to PR #{job['pr']['number']}", notice=True)
-        resolve_bot_threads(job)
+        answer_comments(job)
     job["pr"]["head"] = job["pushed_sha"]
     job["pr"]["ready_sha"] = ""
     job["rounds"]["review"] = 0
@@ -1003,6 +1106,7 @@ def start_next(state: dict, job: dict) -> None:
         return
     if job["state"] == QUEUED:
         claim_checkout(state, job)
+        plan_copy(job).write_text(plan_body(job))
         advance(job, (DEVELOPING, spoke_run("developer")))
         event(job["id"], f"developing in {job['repo_path']}")
     run = job["next_run"]
@@ -1077,24 +1181,37 @@ def check_state(check: dict) -> str:
 
 
 def failing_runs(checks: list) -> dict:
-    """Failed GitHub Actions runs by run id, with their failed check names and latest completion time."""
-    runs = {}
+    """Finished GitHub Actions runs with a failed check, by run id, with their failed check names and latest completion time.
+
+    A run with a check still going is left out: GitHub refuses to re-run it and serves no log for it yet.
+    """
+    runs, busy = {}, set()
     for check in checks:
         match = ACTIONS_RUN.search(check.get("detailsUrl") or "")
-        if check_state(check) != "failed" or not match:
+        if not match:
+            continue
+        state = check_state(check)
+        if state == "pending":
+            busy.add(match[1])
+        if state != "failed":
             continue
         failure = runs.setdefault(match[1], {"names": [], "completed": 0.0})
         failure["names"].append(check.get("name", "?"))
         failure["completed"] = max(failure["completed"], iso_epoch(check.get("completedAt")))
-    return runs
+    return {run_id: failure for run_id, failure in runs.items() if run_id not in busy}
 
 
-def rerun(job: dict, run_id: str, failure: dict, key: str) -> None:
-    """Re-run a run's failed jobs once; when GitHub refuses, count the failure as repeated so the developer gets it."""
+def rerun(job: dict, run_id: str, failure: dict, record: dict, key: str, why: str = "") -> None:
+    """Re-run a run's failed jobs and note the time under `key` in `record`; a refusal notes 0, so the failure counts as repeated.
+
+    A refusal because the run is still busy notes nothing, so the next poll tries again.
+    """
     result = gh("run", "rerun", run_id, "--failed", "--repo", job["slug"], check=False)
-    job["pr"]["reruns"][key] = now() if result.returncode == 0 else 0
-    outcome = "re-ran its failed jobs once" if result.returncode == 0 else f"could not re-run it: {last_line(result.stderr)}"
-    event(job["id"], f"CI run {run_id} failed ({', '.join(failure['names'])}); {outcome}")
+    if result.returncode and RERUN_BUSY in result.stderr:
+        return
+    record[key] = now() if result.returncode == 0 else 0
+    outcome = "re-ran its failed jobs" if result.returncode == 0 else f"could not re-run it: {last_line(result.stderr)}"
+    event(job["id"], f"CI run {run_id} failed ({', '.join(failure['names'])}){why}; {outcome}")
 
 
 def ci_log(job: dict, failures: dict) -> Path:
@@ -1116,7 +1233,7 @@ def failing_ci(job: dict, head: str, checks: list) -> Optional[Feedback]:
         if key in pr["handled"]:
             continue
         if key not in pr["reruns"]:
-            rerun(job, run_id, failure, key)
+            rerun(job, run_id, failure, pr["reruns"], key)
         elif failure["completed"] > pr["reruns"][key]:
             repeated[run_id] = failure
     if not repeated:
@@ -1124,6 +1241,27 @@ def failing_ci(job: dict, head: str, checks: list) -> Optional[Feedback]:
     names = ", ".join(name for failure in repeated.values() for name in failure["names"])
     marks = tuple(("handled", f"{head}:{run_id}") for run_id in repeated)
     return Feedback(f"CI failed again after a rerun ({names})", ("--ci-log", str(ci_log(job, repeated))), marks)
+
+
+def unfixed_ci(job: dict, head: str, checks: list) -> str:
+    """Re-run once more a failure the developer already had at this head, since its round pushed no change.
+
+    Returns the reason to wait on you once that re-run fails too, or "".
+    """
+    pr = job["pr"]
+    stuck = []
+    for run_id, failure in failing_runs(checks).items():
+        key = f"{head}:{run_id}"
+        if key not in pr["handled"]:
+            continue
+        if key not in pr["retried"]:
+            rerun(job, run_id, failure, pr["retried"], key, " at a head the developer left unchanged")
+        elif failure["completed"] > pr["retried"][key]:
+            stuck.append(f"CI run {run_id} ({', '.join(failure['names'])})")
+    if not stuck:
+        return ""
+    verb = "fails" if len(stuck) == 1 else "fail"
+    return f"{', '.join(stuck)} still {verb} at {head[:12]} after a developer round that pushed no change and one more re-run; fix it or re-run it on GitHub"
 
 
 def comment(kind: str, item: dict) -> dict:
@@ -1141,8 +1279,15 @@ def is_reviewer(author: str, author_type: str, me: str) -> bool:
     return author in REVIEW_BOTS or (author_type == "User" and author != me)
 
 
-def open_bot_threads(job: dict) -> list:
-    """The PR's unresolved review threads that a review bot started, each with its id and its comments' URLs."""
+def thread_starter(comments: list) -> tuple:
+    """The login and account type of who started a review thread, its login spelled as the REST API spells it."""
+    author = (comments[0].get("author") or {}) if comments else {}
+    login, kind = author.get("login", ""), author.get("__typename", "")
+    return (f"{login}[bot]" if kind == "Bot" else login), kind
+
+
+def review_threads(job: dict) -> list:
+    """Every review thread of the PR: its id, whether it is resolved, whether a reviewer started it, and its comments' URLs."""
     owner, name = job["slug"].split("/")
     data = gh_json(
         "api", "graphql", "-f", f"query={THREADS_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={job['pr']['number']}"
@@ -1150,21 +1295,32 @@ def open_bot_threads(job: dict) -> list:
     threads = []
     for node in data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
         comments = node["comments"]["nodes"]
-        starter = (comments[0].get("author") or {}).get("login", "") if comments else ""
-        if not node["isResolved"] and f"{starter}[bot]" in REVIEW_BOTS:
-            threads.append({"id": node["id"], "urls": [item["url"] for item in comments]})
+        threads.append({
+            "id": node["id"], "resolved": node["isResolved"], "by_reviewer": is_reviewer(*thread_starter(comments), github_login()),
+            "urls": [item["url"] for item in comments],
+        })
     return threads
 
 
-def resolve_bot_threads(job: dict) -> None:
-    """After a push, post the developer's reply on each review-bot thread it answered and resolve that thread."""
+def open_review_threads(job: dict) -> list:
+    """The unresolved threads a reviewer started, a review bot or a person other than me; each keeps the PR out of Ready."""
+    return [thread for thread in review_threads(job) if thread["by_reviewer"] and not thread["resolved"]]
+
+
+def answer_comments(job: dict) -> None:
+    """After a push, post the developer's reply to each review comment it answered.
+
+    A reply on a review thread also resolves the thread. A reply to a conversation comment or a
+    review body goes out as a PR comment that links to it. A thread left without a reply stays
+    open with a notice, so the user answers it.
+    """
     pr = pr_record(job)
-    pending = pr["bot_comments"]
+    pending = pr["pending_replies"]
     if not pending:
         return
-    resolved = unanswered = 0
-    for thread in open_bot_threads(job):
-        bodies = [pending[url] for url in thread["urls"] if url in pending]
+    resolved = posted = unanswered = 0
+    for thread in review_threads(job):
+        bodies = [pending[url]["body"] for url in thread["urls"] if url in pending and pending[url]["inline"]]
         if not bodies:
             continue
         body = next(filter(None, bodies), "")
@@ -1173,12 +1329,22 @@ def resolve_bot_threads(job: dict) -> None:
             resolved += 1
         else:
             unanswered += 1
-    pr["bot_comments"] = {}
+    for url, reply in pending.items():
+        if reply["inline"] or not reply["body"]:
+            continue
+        path = f"repos/{job['slug']}/issues/{pr['number']}/comments"
+        if gh("api", "--method", "POST", path, "-f", f"body=Re: {url}\n\n{reply['body']}", check=False).returncode == 0:
+            posted += 1
+        else:
+            unanswered += 1
+    pr["pending_replies"] = {}
     if resolved:
-        event(job["id"], f"replied to and resolved {plural(resolved, 'review-bot thread')} on PR #{pr['number']}")
+        event(job["id"], f"replied to and resolved {plural(resolved, 'review thread')} on PR #{pr['number']}")
+    if posted:
+        event(job["id"], f"replied to {plural(posted, 'comment')} on PR #{pr['number']}")
     if unanswered:
-        text = f"{plural(unanswered, 'review-bot thread')} on PR #{pr['number']} still open: the developer gave no reply, or GitHub refused it"
-        event(job["id"], f"{text}; resolve on GitHub: {pr['url']}", notice=True)
+        text = f"{plural(unanswered, 'review comment')} on PR #{pr['number']} still open: the developer gave no reply, or GitHub refused it"
+        event(job["id"], f"{text}; answer on GitHub: {pr['url']}", notice=True)
 
 
 def commits_behind(job: dict, head: str) -> int:
@@ -1233,8 +1399,8 @@ def comments_feedback(job: dict, comments: list) -> Feedback:
         if not body:
             continue
         lines += [f"## {item['author']}{bot}{where}", f"Comment: {item['url']}", "", body, ""]
-        if bot and item["location"]:
-            pr["bot_comments"][item["url"]] = ""
+        if asks_for_work(item):
+            pr["pending_replies"][item["url"]] = {"inline": bool(item["location"]), "body": ""}
     path.write_text("\n".join(lines))
     return Feedback(f"{len(comments)} new review comment(s)", ("--comments", str(path)), tuple(("seen", c["key"]) for c in comments))
 
@@ -1262,10 +1428,10 @@ def build_gaps(checks: list) -> list:
 
 
 def ready_gaps(view: dict, threads: list) -> list:
-    """What keeps the PR from Ready, the branch update aside: the build and the review bots' open threads."""
+    """What keeps the PR from Ready, the branch update aside: the build and the reviewers' open threads."""
     gaps = build_gaps(view.get("statusCheckRollup") or [])
     if threads:
-        gaps.append(f"{plural(len(threads), 'open review-bot thread')}")
+        gaps.append(f"{plural(len(threads), 'open review thread')}")
     return gaps
 
 
@@ -1305,7 +1471,7 @@ def set_pr_stage(job: dict, target: str, head: str, reason: str = "") -> None:
     elif previous == DONE:
         event(job["id"], f"PR #{pr['number']} is no longer ready to merge: {reason}", notice=True)
     else:
-        text = "its build is green, no review-bot thread is open and its branch is updated; it waits for an approval"
+        text = "its build is green, no review thread is open and its branch is updated; it waits for an approval"
         event(job["id"], f"ready: PR #{pr['number']} at {head[:12]}: {text}", notice=True)
 
 
@@ -1320,7 +1486,7 @@ def update_branch(state: dict, job: dict) -> None:
 
 
 def update_readiness(state: dict, job: dict, view: dict, gaps: list, behind: int) -> None:
-    """Ready: a green build, no open review-bot thread and a branch updated once. Done: Ready and approved."""
+    """Ready: a green build, no open review thread and a branch updated once. Done: Ready and approved."""
     pr, head = job["pr"], view["headRefOid"]
     if gaps:
         set_pr_stage(job, PR_OPEN, head, "; ".join(gaps))
@@ -1341,7 +1507,7 @@ def finish(state: dict, job: dict, text: str) -> None:
 
 
 def poll_pr(state: dict, job: dict) -> None:
-    """Act on the PR's GitHub state, one problem per poll: a rebase, a CI failure, then review comments; else readiness."""
+    """Act on the PR's GitHub state, one problem per poll: a rebase, a CI failure the developer left unchanged, a CI failure, then review comments; else readiness."""
     if job["state"] not in ON_GITHUB or job["paused"]:
         return
     pr = pr_record(job)
@@ -1351,7 +1517,7 @@ def poll_pr(state: dict, job: dict) -> None:
         return
     head = view["headRefOid"]
     note_head(job, head)
-    gaps = ready_gaps(view, open_bot_threads(job))
+    gaps = ready_gaps(view, open_review_threads(job))
     behind = commits_behind(job, head)
     pr["waiting_on"] = waiting_on(job, view, gaps, behind)
     if view.get("mergeStateStatus") in REBASE_STATES:
@@ -1359,7 +1525,12 @@ def poll_pr(state: dict, job: dict) -> None:
         if conflict:
             request_developer(job, conflict)
         return
-    ci = failing_ci(job, head, view.get("statusCheckRollup") or [])
+    checks = view.get("statusCheckRollup") or []
+    unfixed = unfixed_ci(job, head, checks)
+    if unfixed:
+        wait_on_you(job, unfixed, (PR_OPEN, None))
+        return
+    ci = failing_ci(job, head, checks)
     if ci:
         request_developer(job, ci)
         return
@@ -1560,7 +1731,7 @@ def new_job(job_id: str, match: re.Match, title: str, plan: Path, repo: str, slu
         "repo_path": repo, "slug": slug, "base": base, "branch": branch, "state": QUEUED, "created": now(),
         "paused": False, "rounds": {"review": 0, "pr": 0}, "seq": 0, "cost_usd": 0.0, "next_run": None,
         "spoke": None, "session": None, "hold": None, "waiting": None, "pr": None, "pushed_sha": "",
-        "network_retried": False, "errors": 0,
+        "network_retried": False, "errors": 0, "replanned_at": 0,
     }
 
 
@@ -1643,6 +1814,8 @@ def decide(job: dict, answer: str) -> None:
         raise HubError(f"{job['id']} has no open question")
     decided = decisions(hold, answer)
     record_decision(Path(job["plan"]), decided)
+    if plan_copy(job).is_file():
+        record_decision(plan_copy(job), decided)
     questions = "\n".join(hold["questions"])
     recorded = "\n".join(f"- {line}" for line in decided)
     job["hold"] = None
@@ -1693,14 +1866,44 @@ def pause(state: dict, job_id: Optional[str]) -> None:
     event(job["id"], f"paused: a running spoke finishes, nothing else starts until `go {job['id']}`", notice=True)
 
 
-def requeue(state: dict, job: dict) -> None:
+def close_pr(job: dict, reason: str) -> None:
+    """Close the job's PR with the reason as its comment; the branch stays, and the next round opens a new PR from it."""
+    if not job["pr"]:
+        raise HubError(f"{job['id']} has no open PR to close; requeue it without a reason")
+    number = job["pr"]["number"]
+    comment = f"Closed: the plan changed, so this work starts over in a new PR from `{job['branch']}`.\n\n{reason}"
+    closed = gh("pr", "close", str(number), "--repo", job["slug"], "--comment", comment, check=False)
+    if closed.returncode:
+        raise HubError(f"closing PR #{number} failed, so {job['id']} was not requeued: {last_line(closed.stderr or closed.stdout)}")
+    job["pr"] = None
+    job["replanned_at"] = int(now())
+    event(job["id"], f"closed PR #{number}: {reason}", notice=True)
+
+
+def requeue(state: dict, job: dict, reason: str = "") -> None:
+    """Start the job over with a fresh developer run; with a reason, first close its PR with it, so the next round is reviewed and opens a new PR."""
     if job["state"] == MERGED:
         raise HubError(f"{job['id']} is finished: its PR was merged or closed")
     if job["spoke"]:
         raise HubError(f"the {job['spoke']['role']} of {job['id']} is still running; `pause {job['id']}` and requeue once it ends")
+    if reason:
+        close_pr(job, reason)
     release_checkout(state, job)
     job.update(state=QUEUED, next_run=None, hold=None, waiting=None, paused=False, rounds={"review": 0, "pr": 0}, network_retried=False, reviewed_sha="")
     event(job["id"], "requeued: it starts again with a fresh developer run", notice=True)
+
+
+def plan_diff_text(job: dict) -> str:
+    """Whether the job has an open PR, then how its plan changed since the job started, for the control session's requeue reason."""
+    pr = f"PR #{job['pr']['number']} open" if job["pr"] and job["state"] != MERGED else "no open PR"
+    copy = plan_copy(job)
+    if not copy.is_file():
+        return f"{pr}\nno copy of the plan {job['id']} started from"
+    old, new = copy.read_text(), plan_body(job)
+    if old == new:
+        return f"{pr}\nplan unchanged since {job['id']} started"
+    diff = difflib.unified_diff(old.splitlines(), new.splitlines(), "plan the job started from", "plan now", lineterm="")
+    return "\n".join([pr, *diff])
 
 
 def delete_branch(state: dict, job: dict) -> None:
@@ -1950,13 +2153,13 @@ STATE_COMMANDS = {
     "decide": lambda state, options: decide(find_job(state, options.job), " ".join(options.answer)),
     "go": lambda state, options: go(state, options.job),
     "pause": lambda state, options: pause(state, options.job),
-    "requeue": lambda state, options: requeue(state, find_job(state, options.job)),
+    "requeue": lambda state, options: requeue(state, find_job(state, options.job), " ".join(options.reason)),
     "merge": lambda state, options: merge(state, find_job(state, options.job)),
 }
 
 
 def print_enqueued(job: dict) -> None:
-    body = HEADER.sub("", Path(job["plan"]).read_text(), count=1)
+    body = plan_body(job)
     missing = [section for section in ("## Decisions", "## Out of scope") if not re.search(rf"^{section}\b", body, re.M)]
     print(f"queued {job['id']}: {job['title']}")
     print(f"branch {job['branch']} in {job['repo_path']}, from origin/{job['base']}")
@@ -1981,8 +2184,11 @@ def parse_arguments() -> argparse.Namespace:
     decide_parser.add_argument("answer", nargs="+")
     for name, text in (("go", "lift a pause or block, or take a waiting job's parked step"), ("pause", "pause one job, or the whole hub")):
         commands.add_parser(name, help=text).add_argument("job", nargs="?")
-    for name, text in (("requeue", "start a job over with a fresh developer run"), ("merge", "squash-merge a ready job's PR")):
-        commands.add_parser(name, help=text).add_argument("job")
+    requeue_parser = commands.add_parser("requeue", help="start a job over with a fresh developer run; with a reason, close its PR first")
+    requeue_parser.add_argument("job")
+    requeue_parser.add_argument("reason", nargs="*", help="the comment that closes the PR; the next round opens a new one")
+    commands.add_parser("merge", help="squash-merge a ready job's PR").add_argument("job")
+    commands.add_parser("plan-diff", help="whether a job has an open PR, and how its plan changed since it started").add_argument("job")
     commands.add_parser("watch", help="print new notices and stale-heartbeat warnings, for a Monitor")
     commands.add_parser("statusline", help="one line for Claude Code's status line: the hub and each open job, no costs")
     return parser.parse_args()
@@ -1999,6 +2205,8 @@ def main() -> None:
             print(statusline_text(load_state()))
         elif options.command == "status":
             print(status_text(load_state()))
+        elif options.command == "plan-diff":
+            print(plan_diff_text(find_job(load_state(), options.job)))
         elif options.command == "enqueue":
             print_enqueued(enqueue(options.plan, options.repo, options.title, options.base))
         else:
