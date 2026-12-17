@@ -53,7 +53,7 @@ flowchart TB
 ## The user's day
 
 1. Open the control session. Start the hub. Type `/review-watch`.
-2. For each job, open a planner session: `/ticket-brief` (optional), then `/scope [KEY]` (added 2026-12-17). It writes the plan in plan mode, runs the plan check and records it. If plan mode asks "Ready to code?", press Esc. Every "Yes" starts coding, and typed feedback such as "yes" reads as approval too.
+2. For each job, open a planner session. It always runs the same four steps (decided 2026-12-17): `/ticket-brief <KEY>`, `/scope [KEY]`, `/handoff [KEY]`, close. A job with no ticket has no brief and starts at `/scope`. `/scope` (added 2026-12-17) writes the plan in plan mode, runs the plan check and records it. If plan mode asks "Ready to code?", press Esc. Every "Yes" starts coding, and typed feedback such as "yes" reads as approval too.
 3. Run `/handoff [KEY]` in the planner or in the control session, then close the planner. `/handoff` is the approval: it writes `status: approved` into the plan header.
 4. In the control session: answer `decide` and `go`, answer a review comment the hub left open, and type `merge <id>`.
 

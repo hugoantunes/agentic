@@ -42,12 +42,18 @@ checks each PR review comment before acting on it and drafts paste-ready replies
 
 ### Work one ticket
 
-1. Run `/agentic:ticket-brief ABC-123`. It gathers the ticket, its links and the code they touch.
-2. Run `/agentic:tdd-ticket ABC-123`. It proposes a test list and stops for your review.
-3. Approve or edit the test list. It then writes one failing test at a time and makes it pass.
-4. Run `/agentic:local-review`. It reviews the unpushed changes, applies the fixes, then runs lint
-   and tests.
-5. Commit and push yourself: `local-review` never commits, and `tdd-ticket` commits only if asked.
+One session per ticket, always the same four steps:
+
+1. Run `/ticket-brief ABC-123`. It gathers the ticket, its links and the code they touch.
+2. Run `/scope ABC-123`. It writes the plan with you, then a separate agent checks the plan
+   against the code.
+3. Run `/handoff ABC-123`. It queues the plan for the [agent hub](#agent-hub), which builds it,
+   reviews the change and opens the PR.
+4. Close the session.
+
+- With no ticket, skip step 1 and tell `/scope` what to build.
+- If plan mode asks "Ready to code?", press Esc. "Yes" starts coding in that session.
+- Without the hub, run `/agentic:tdd-ticket ABC-123` after the brief, then `/agentic:local-review`.
 
 ### Review a PR
 
@@ -59,74 +65,14 @@ checks each PR review comment before acting on it and drafts paste-ready replies
 
 ### Run the agent hub
 
-The [agent hub](#agent-hub) takes a plan you approved to a PR that is ready to merge. A job is one
-plan, from `/handoff` to merge.
-
-Set it up once, from a clone of this repo:
-
-1. Run `cp -R skills ~/.claude/`. The hub calls `/tdd-ticket` and `/local-review` by these names,
-   so the plugin install is not enough.
-2. Run `cp -R hub ~/.claude/hub`.
-3. Copy `hub/commands/hub.md`, `hub/commands/scope.md` and `hub/commands/handoff.md` to
-   `~/.claude/commands/`.
-4. Copy `hub/agents/plan-checker.md` to `~/.claude/agents/`. `/scope` and `/handoff` start this
-   agent to check a plan against the code.
-5. In the three command files and in `~/.claude/hub/prompts/plan-check.md`, replace `~` with the
-   absolute path of your home folder. I run them with absolute paths; `~` in `allowed-tools` is
-   untested.
-6. Add this line to `~/.claude/CLAUDE.md`: "Before writing a plan in plan mode, read
-   `~/.claude/hub/prompts/plan-format.md` and follow it."
-7. Add the plan sections hook to `~/.claude/settings.json`, with your own path. It refuses to
-   leave plan mode while the plan lacks `## Tests`, `## Decisions` or `## Out of scope`:
-
-   ```json
-   "hooks": {
-     "PreToolUse": [
-       {
-         "matcher": "ExitPlanMode",
-         "hooks": [
-           {"type": "command", "command": "python3 -I /home/you/.claude/hub/plan_check.py", "timeout": 10}
-         ]
-       }
-     ]
-   }
-   ```
-8. If the `claude` CLI is not at `~/.local/bin/claude`, set the `HUB_CLAUDE` environment variable
-   to its path.
-9. If a repo keeps database migrations, name their folder in `~/.claude/hub/repos.json`, for
-   example `{"acme/widgets": {"migrations": "db/versions"}}`. The hub then rebases a PR when the
-   base branch gains a migration.
-10. Run `python3 -I ~/.claude/hub/test_hub.py`. Every test must pass.
-
-Then, each day:
-
-1. Open a session, the control session, and type `/hub`. It starts the hub and a board at
+1. Open one session, the control session, and type `/hub`. It starts the hub and a board at
    `http://127.0.0.1:8765`. The hub stops when this session ends.
-2. For each job, open a second session inside the repo and type `/scope ABC-123`, or
-   `/scope` and what to build. It writes the plan with you in plan mode, in the format of
-   [`hub/prompts/plan-format.md`](hub/prompts/plan-format.md).
-3. `/scope` then starts a separate agent, the plan checker. It reads the plan and the code on
-   the base branch, and lists each behavior the plan leaves open or gets wrong. The agents run
-   headless, so each of those would come back to you later as a question.
-4. Answer each item in the menu. The session writes your answers into the plan and records the
-   plan check.
-5. If plan mode asks "Ready to code?", press Esc. "Yes" starts coding in that session.
-6. Type `/handoff ABC-123`, or `/handoff` when there is no ticket. It stops when a `## Tests` item
-   names no test file or no assertion. If the plan has no plan check, or changed after it,
-   `/handoff` offers to run the check or to hand the plan over unchecked.
-7. Confirm the title, then close that session.
-8. The hub runs the developer, the reviewer and the documenter, then pushes the branch and opens
-   the PR.
-9. The hub then watches the PR. It reruns a failed CI run once and sends CI failures and review
-   comments to the developer.
-10. Answer the hub in the control session. A question comes as a menu, and `go <id>` lifts a
-    block.
-11. When the hub says `ready to merge`, type `merge <id>`. The hub never merges on its own.
-
-To get a browser notification when a job needs you, press `Notify me in the browser` on the board.
+2. Work each ticket in its own session, as in [Work one ticket](#work-one-ticket).
+3. Answer the hub in the control session. A question comes as a menu, and `go <id>` lifts a block.
+4. When the hub says `ready to merge`, type `merge <id>`. The hub never merges on its own.
 
 Don't edit a repo's checkout while its job runs. The hub works in that checkout, one job per repo
-at a time.
+at a time. [Set up the hub](#set-up-the-hub) has the one-time setup.
 
 ## Requirements
 
@@ -159,30 +105,48 @@ My global setup, in [`settings/`](settings). Optional; the plugin doesn't load i
 ## Agent hub
 
 My orchestrator for headless Claude Code agents, in [`hub/`](hub). Optional; the plugin doesn't
-load it.
+load it. It takes a plan from `/handoff` to a PR that is ready to merge.
 
 - `hub.py`: a Python script with no model. It runs a developer, a reviewer and a documenter per
   job with `claude -p`, opens the PR, and watches CI and review comments until the PR is ready.
 - `board.py`: a live status page on `http://127.0.0.1:8765`, with a search over past jobs, runs
-  and reviews.
+  and reviews, and a browser notification when a job needs you.
 - `commands/`: `/hub` starts the hub and runs its commands; `/scope` writes a plan and has it
   checked; `/handoff` queues it.
 - `agents/plan-checker.md`: the agent that checks a plan against the code. The hub queues a plan
   only after this plan check, unless you hand it over unchecked.
-- `plan_check.py`: a hook that refuses to leave plan mode while the plan lacks the sections the
-  agents need.
+- `plan_check.py`: an optional hook that refuses to leave plan mode while the plan lacks the
+  sections the agents need. `DESIGN.md` describes its settings entry.
 - `DESIGN.md`: the design and the decisions as built.
 
 On GitHub the hub pushes the job's branch, opens the PR, reruns failed CI, rebases the branch on a
 conflict, and posts the developer's replies to review comments under your account. It merges only
 when you type `merge <id>`.
 
-The hub and the board keep their data in `~/.claude/hub`: `state.json`, `events.log`, `runs/`,
-`history.db` and `reviews.jsonl`. Don't delete `reviews.jsonl`. It holds the only copy of a review's
-conclusion once Claude Code has deleted the review's transcript.
+The hub and the board keep their data in `~/.claude/hub`. Don't delete `reviews.jsonl` there. It
+holds the only copy of a review's conclusion once Claude Code has deleted the review's transcript.
 
-It needs `gh`, the `claude` CLI and Python 3.9; it uses the standard library only.
-[Run the agent hub](#run-the-agent-hub) has the setup and the daily steps.
+### Set up the hub
+
+The hub needs `gh`, the `claude` CLI and Python 3.9; it uses the standard library only. From a
+clone of this repo:
+
+1. Run `cp -R skills ~/.claude/`. The hub calls `/tdd-ticket` and `/local-review` by these names,
+   so the plugin install is not enough.
+2. Run `cp -R hub ~/.claude/hub`.
+3. Copy `hub/commands/*.md` to `~/.claude/commands/`.
+4. Copy `hub/agents/plan-checker.md` to `~/.claude/agents/`.
+5. In the three command files and in `~/.claude/hub/prompts/plan-check.md`, replace `~` with the
+   absolute path of your home folder. `~` in `allowed-tools` is untested.
+6. Run `python3 -I ~/.claude/hub/test_hub.py`. Every test must pass.
+
+Two settings are optional:
+
+- If the `claude` CLI is not at `~/.local/bin/claude`, set the `HUB_CLAUDE` environment variable
+  to its path.
+- If a repo keeps database migrations, name their folder in `~/.claude/hub/repos.json`, for
+  example `{"acme/widgets": {"migrations": "db/versions"}}`. The hub then rebases a PR when the
+  base branch gains a migration.
 
 ## License
 
