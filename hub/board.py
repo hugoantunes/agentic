@@ -14,6 +14,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import html
 import http.server
 import importlib.util
@@ -43,8 +44,11 @@ def load_hub():
 hub = load_hub()
 
 PORT = 8765
+LOCAL_HOSTS = ("127.0.0.1", "localhost")
 REFRESH_SECONDS = 5
+NOTIFY_AGAIN_SECONDS = 300
 INDEX_SECONDS = 10
+INDEX_STALE_SECONDS = 60
 MESSAGE_CHARS = 400
 SUMMARY_CHARS = 300
 JOB_EVENTS = 1000
@@ -71,6 +75,7 @@ REVIEW_COMMAND = "<command-name>/review</command-name>"
 COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>")
 PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 EVENT_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ([!-]) ([^:]+): (.*)$")
+EVENT_COST = re.compile(r"(?<= min), (?:\$\d+\.\d\d|cost unknown)|(?<=;) \$\d+\.\d\d in spokes,")
 FENCE = re.compile(r"^\s*(```|~~~)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 RULE = re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$")
@@ -81,7 +86,7 @@ CODE_MARK = "\x00"
 LINK = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 BOLD = re.compile(r"\*\*(.+?)\*\*")
 ITALIC = re.compile(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])")
-INDEX_STATUS = {"error": "", "at": 0.0}
+INDEX_STATUS = {"error": "", "at": time.monotonic()}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
@@ -155,7 +160,10 @@ def index_runs(connection: sqlite3.Connection, runs: list) -> None:
 
 
 def index_events(connection: sqlite3.Connection) -> None:
-    """Index events.log lines written since the last pass; the key holds each line's time, so a new log can't overwrite old entries."""
+    """Index events.log lines written since the last pass, without what the spokes cost: the board shows no costs.
+
+    The key holds each line's time, so a new log can't overwrite old entries.
+    """
     if not hub.EVENTS_PATH.exists():
         return
     offset = int(mark(connection, "events.offset") or 0)
@@ -169,7 +177,8 @@ def index_events(connection: sqlite3.Connection) -> None:
     for raw in complete.splitlines(keepends=True):
         match = EVENT_LINE.match(raw.decode(errors="replace").rstrip("\n"))
         if match:
-            moment, _, subject, text = match.groups()
+            moment, _, subject, logged = match.groups()
+            text = EVENT_COST.sub("", logged)
             at = datetime.strptime(moment, "%Y-%m-%d %H:%M:%S").timestamp()
             upsert(connection, f"event:{moment}:{position}", "event", subject, at, subject, hub.one_line(text, SUMMARY_CHARS), text)
         position += len(raw)
@@ -243,26 +252,66 @@ def index_reviews(connection: sqlite3.Connection) -> None:
         upsert(connection, f"review:{path.stem}", "review", ref, transcript["started"], f"review {ref}", summary, session_body(transcript["texts"]), url)
 
 
+class SourcesFailed(Exception):
+    """Some sources of an index pass failed; the others were indexed."""
+
+
 def index_all(connection: sqlite3.Connection) -> None:
+    """Refresh the index from every source, each in a transaction of its own, so one that fails leaves the others indexed.
+
+    The failures are raised together once every source had its turn.
+    """
     state, runs = hub.load_state(), spoke_runs()
-    with connection:
-        index_jobs(connection, state)
-        index_runs(connection, runs)
-        index_events(connection)
-        index_spoke_sessions(connection, runs, state)
-        index_reviews(connection)
+    sources = (
+        ("jobs", lambda: index_jobs(connection, state)),
+        ("runs", lambda: index_runs(connection, runs)),
+        ("events", lambda: index_events(connection)),
+        ("sessions", lambda: index_spoke_sessions(connection, runs, state)),
+        ("reviews", lambda: index_reviews(connection)),
+    )
+    failed = []
+    for name, index_source in sources:
+        try:
+            with connection:
+                index_source()
+        except Exception as error:
+            failed.append(f"{name}: {hub.describe(error)}")
+    if failed:
+        raise SourcesFailed("; ".join(failed))
+
+
+def index_pass() -> None:
+    """One refresh of the index, on a connection of its own, so a history.db deleted while the board runs is built again.
+
+    Any error shows on the board instead of stopping the thread.
+    """
+    try:
+        with contextlib.closing(connect()) as connection:
+            index_all(connection)
+        INDEX_STATUS["error"] = ""
+    except SourcesFailed as error:
+        INDEX_STATUS["error"] = str(error)
+    except Exception as error:
+        INDEX_STATUS["error"] = hub.describe(error)
+    INDEX_STATUS["at"] = time.monotonic()
 
 
 def keep_indexing() -> None:
-    """Refresh the index until the board stops; the last error shows on the board instead of stopping the thread."""
-    connection = connect()
+    """Refresh the index until the board stops."""
     while True:
-        try:
-            index_all(connection)
-            INDEX_STATUS.update(error="", at=time.time())
-        except (OSError, sqlite3.Error, KeyError, ValueError) as error:
-            INDEX_STATUS["error"] = hub.describe(error)
+        index_pass()
         time.sleep(INDEX_SECONDS)
+
+
+def reread_events() -> None:
+    """Make the next pass index events.log from its start, so a change to how events are indexed reaches older entries."""
+    with contextlib.closing(connect()) as connection, connection:
+        set_mark(connection, "events.offset", "0")
+
+
+def index_silence() -> float:
+    """Seconds since the last index pass ended, on a clock that stops while the laptop sleeps."""
+    return time.monotonic() - INDEX_STATUS["at"]
 
 
 def fts_query(text: str) -> str:
@@ -557,15 +606,19 @@ const permission = () => ("Notification" in window ? Notification.permission : "
 const announce = () => {
   document.body.dataset.notify = permission();
   const needs = [...document.querySelectorAll("[data-need]")];
-  const told = new Set(stored(localStorage, NOTIFIED, "[]"));
+  const told = stored(localStorage, NOTIFIED, "{}");
+  const due = Date.now() - NOTIFY_AGAIN_MS;
+  const open = {};
   for (const need of needs) {
-    if (told.has(need.dataset.need) || permission() !== "granted") continue;
-    const note = new Notification(need.dataset.title, { body: need.dataset.body, tag: need.dataset.need });
-    note.onclick = () => { window.focus(); go(need.dataset.href); };
-    told.add(need.dataset.need);
+    const key = need.dataset.need;
+    if (permission() === "granted" && (told[key] || 0) <= due) {
+      const note = new Notification(need.dataset.title, { body: need.dataset.body, tag: key, renotify: true });
+      note.onclick = () => { window.focus(); go(need.dataset.href); };
+      told[key] = Date.now();
+    }
+    if (told[key]) open[key] = told[key];
   }
-  const open = new Set(needs.map((need) => need.dataset.need));
-  localStorage.setItem(NOTIFIED, JSON.stringify([...told].filter((need) => open.has(need))));
+  localStorage.setItem(NOTIFIED, JSON.stringify(open));
 };
 let mermaid = null;
 const draw = async () => {
@@ -1208,7 +1261,7 @@ def health_region() -> str:
 
 
 def alerts_region(state: dict) -> str:
-    """Warnings that hold for the whole board: stale code, a paused hub, a usage limit, a broken history index."""
+    """Warnings that hold for the whole board: stale code, a paused hub, a usage limit, a history index that failed or went silent."""
     alerts = []
     if hub.running_pid(hub.PID_PATH, "hub.py") and changed_since(modified(hub.PID_PATH), [HUB_CODE]):
         alerts.append(chip("attention", "the hub runs an older hub.py: stop it, then run /hub"))
@@ -1220,11 +1273,13 @@ def alerts_region(state: dict) -> str:
         alerts.append(chip("attention", f"usage limit until {hub.clock(state['limit_until'])}"))
     if INDEX_STATUS["error"]:
         alerts.append(chip("error", f"history index: {INDEX_STATUS['error']}"))
+    elif index_silence() > INDEX_STALE_SECONDS:
+        alerts.append(chip("error", f"history index: no pass for {hub.minutes(index_silence())}: run /hub board"))
     return "".join(alerts)
 
 
 def needs_region(state: dict) -> str:
-    """One hidden element per job that needs the user; the page script turns each new one into a browser notification."""
+    """One hidden element per job that needs the user; the page script sends a browser notification for each new one, and again every NOTIFY_AGAIN_SECONDS while it stays."""
     marks = []
     for job in hub.ordered_jobs(state):
         needs = job_needs(job)
@@ -1429,7 +1484,7 @@ def runs_pane(connection: sqlite3.Connection, job: dict) -> str:
 
 
 def events_pane(job: dict, view: View, events: list) -> str:
-    """The job's whole history, oldest first, as the log has it; a notice is one the control session showed."""
+    """The job's whole history, oldest first, as the log has it but without costs; a notice is one the control session showed."""
     staged = staged_events(events)
     if not staged:
         return '<h2>Events</h2><p class="empty">No events yet.</p>'
@@ -1590,7 +1645,7 @@ def page(connection: sqlite3.Connection, view: View = View()) -> str:
 
 
 def reload_script() -> str:
-    return SCRIPT.replace("REFRESH_MS", str(REFRESH_SECONDS * 1000))
+    return SCRIPT.replace("REFRESH_MS", str(REFRESH_SECONDS * 1000)).replace("NOTIFY_AGAIN_MS", str(NOTIFY_AGAIN_SECONDS * 1000))
 
 
 def error_page(error: Exception) -> str:
@@ -1643,6 +1698,9 @@ def entry_page(connection: sqlite3.Connection, entry_id: str) -> Optional[str]:
 
 class BoardHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname not in LOCAL_HOSTS:
+            self.send_error(403, "The board answers only to its localhost address")
+            return
         status, text = self.respond(urllib.parse.urlsplit(self.path))
         if text is None:
             self.send_error(status)
@@ -1710,7 +1768,7 @@ def serve(port: int) -> None:
         print(f"board: already running at {url}", flush=True)
         return
     BOARD_PID.write_text(str(os.getpid()))
-    connect().close()
+    reread_events()
     threading.Thread(target=keep_indexing, daemon=True).start()
     print(f"board: {url}", flush=True)
     server.serve_forever()

@@ -1522,6 +1522,8 @@ class BoardTest(HubTest):
         self.assertIn('<b>1</b>All', page)
         self.assertIn('<b>0</b>Open', page)
         self.assertIn("<span>Merged or closed</span></p><p>PR merged on GitHub</p>", page)
+        self.assertRegex(page, r'<span class="text">finished: PR merged on GitHub; [\d.]+ h since queued</span>')
+        self.assertNotIn("$", self.body(page))
         history = self.page(show="history")
         self.assertIn('<section class="group group-history"><h3>Merged or closed · 1</h3><a data-nav href="/?job=ABC-400&amp;list=history" id="row-ABC-400"', history)
         self.assertEqual(self.step(history, "Done"), ("done", ""))
@@ -1535,18 +1537,50 @@ class BoardTest(HubTest):
         self.assertIn("setInterval(refresh, 5000)", text)
         self.assertEqual(self.board.BoardHandler.respond(self.board.urllib.parse.urlsplit("/nope")), (404, None))
 
-    def test_the_board_takes_no_posts(self):
+    def test_the_board_takes_no_posts_and_answers_only_to_its_local_address(self):
         server = self.board.http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.board.BoardHandler)
-        thread = threading.Thread(target=server.handle_request)
+        server.timeout = 5
+        requests = (
+            ("POST", "/handoff", "what=ABC-552", {"Content-Type": "application/x-www-form-urlencoded"}),
+            ("GET", "/", None, {"Host": "evil.example:8765"}),
+            ("GET", "/", None, {"Host": f"localhost:{server.server_port}"}),
+            ("GET", "/", None, {}),
+        )
+        thread = threading.Thread(target=lambda: [server.handle_request() for _ in requests])
         thread.start()
-        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        statuses = []
         try:
-            connection.request("POST", "/handoff", "what=ABC-552", {"Content-Type": "application/x-www-form-urlencoded"})
-            self.assertEqual(connection.getresponse().status, 501)
+            for method, path, body, headers in requests:
+                connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                connection.request(method, path, body, headers)
+                statuses.append(connection.getresponse().status)
+                connection.close()
         finally:
-            connection.close()
             thread.join()
             server.server_close()
+        self.assertEqual(statuses, [501, 403, 200, 200])
+
+    def test_an_index_pass_keeps_the_other_sources_when_one_fails_and_rebuilds_a_deleted_history(self):
+        self.enqueue()
+        runs = self.home / "runs" / "ABC-400" / "runs.jsonl"
+        runs.parent.mkdir(parents=True, exist_ok=True)
+        runs.write_text('{"job": "ABC-400", "seq": 1, "role": "developer"}\n')
+        self.board.index_pass()
+        self.assertIn("history index: runs: KeyError: &#x27;status&#x27;", self.board.alerts_region(self.hub.load_state()))
+        self.assertTrue(self.board.job_events(self.history, "ABC-400"))
+        runs.unlink()
+        self.history.close()
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{self.board.HISTORY_PATH}{suffix}").unlink(missing_ok=True)
+        self.board.index_pass()
+        self.history = self.board.connect()
+        self.assertTrue(self.board.job_events(self.history, "ABC-400"))
+        self.assertNotIn("history index", self.board.alerts_region(self.hub.load_state()))
+        with mock.patch.object(self.board, "index_all", side_effect=TypeError("boom")):
+            self.board.index_pass()
+        self.assertIn("history index: TypeError: boom", self.board.alerts_region(self.hub.load_state()))
+        self.board.INDEX_STATUS.update(error="", at=time.monotonic() - self.board.INDEX_STALE_SECONDS - 1)
+        self.assertIn("history index: no pass for 1 min", self.board.alerts_region(self.hub.load_state()))
 
     def test_the_card_shows_how_long_each_role_worked_and_links_the_kept_review_report(self):
         report = self.root / "scratch-report.md"
@@ -1573,7 +1607,10 @@ class BoardTest(HubTest):
         recent = re.findall(event, page)
         self.assertEqual(len(recent), 5)
         self.assertEqual(recent[0], ("notice", "pr", "opened PR #10"))
-        stages = re.findall(event, self.page(job="ABC-400", tab="events"))
+        events = self.page(job="ABC-400", tab="events")
+        self.assertRegex(events, r'<span class="text">developer done after 0 min(?:, \d+ advisor calls)?: ')
+        self.assertNotIn("$", self.body(page) + self.body(events))
+        stages = re.findall(event, events)
         self.assertGreater(len(stages), 5)
         self.assertEqual([stage for _, stage, _ in stages[:4]], ["queued", "queued", "queued", "developer"])
         self.assertEqual(stages[-2:], [("event", "documenter", "documenter do"), ("notice", "pr", "opened PR #10")])
