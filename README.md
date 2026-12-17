@@ -98,10 +98,12 @@ Then, each day:
 
 1. Open a session, the control session, and type `/hub`. It starts the hub and a board at
    `http://127.0.0.1:8765`. The hub stops when this session ends.
-2. For each job, open a second session inside the repo and write the plan in plan mode.
+2. For each job, open a second session inside the repo and write the plan in plan mode. The plan
+   must follow [`hub/prompts/plan-format.md`](hub/prompts/plan-format.md): the agents run headless,
+   so each behavior the plan leaves open comes back to you as a question.
 3. When plan mode asks "Ready to code?", press Esc. "Yes" starts coding in that session.
-4. Type `/handoff ABC-123`, or `/handoff` when there is no ticket. Confirm the title, then close
-   that session.
+4. Type `/handoff ABC-123`, or `/handoff` when there is no ticket. It stops when a `## Tests` item
+   names no test file or no assertion. Confirm the title, then close that session.
 5. The hub runs the developer, the reviewer and the documenter, then pushes the branch and opens
    the PR.
 6. The hub then watches the PR. It reruns a failed CI run once and sends CI failures and review
