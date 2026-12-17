@@ -1,6 +1,6 @@
 ---
 name: plan-checker
-description: Checks a plan for the agent hub before /handoff. It finds each behavior the plan leaves open or gets wrong, with its proof in the code. /plan-job and /handoff start it; its prompt is only the plan path and the repo path.
+description: Checks a plan for the agent hub before /handoff. It finds each behavior the plan leaves open or gets wrong, with its proof in the code. /scope and /handoff start it; its prompt is only the plan path and the repo path.
 tools: Read, Grep, Glob, Bash
 model: opus
 ---

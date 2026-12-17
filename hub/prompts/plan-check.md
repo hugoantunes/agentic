@@ -1,6 +1,6 @@
 # Plan check: how to run it
 
-`/plan-job` and `/handoff` follow these steps. A separate agent, `plan-checker`, reads the plan and
+`/scope` and `/handoff` follow these steps. A separate agent, `plan-checker`, reads the plan and
 the code with no context from the planner and returns each behavior the plan leaves open. Its
 checklist is in `~/.claude/agents/plan-checker.md`. The hub queues a plan only when its check is
 recorded and the plan has not changed since.

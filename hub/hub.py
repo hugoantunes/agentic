@@ -2428,7 +2428,7 @@ def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="hub.py", description="The agent hub; DESIGN.md is the spec.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("run", help="loop until stopped: settle and start spokes, poll PRs, write the heartbeat")
-    stamp_parser = commands.add_parser("stamp", help="record that a plan had its plan check, as the plan is now (/plan-job and /handoff run this)")
+    stamp_parser = commands.add_parser("stamp", help="record that a plan had its plan check, as the plan is now (/scope and /handoff run this)")
     stamp_parser.add_argument("--plan", required=True)
     enqueue_parser = commands.add_parser("enqueue", help="write the plan header and queue the job (/handoff runs this)")
     enqueue_parser.add_argument("--plan", required=True)

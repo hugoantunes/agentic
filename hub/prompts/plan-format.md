@@ -7,7 +7,7 @@ back to the user as a question, so settle it here.
 ## Sections
 
 `/handoff` stops when `## Tests`, `## Decisions` or `## Out of scope` is missing. The hub queues
-a plan only after its plan check: `/plan-job` runs it, and `/handoff` runs it when it is missing
+a plan only after its plan check: `/scope` runs it, and `/handoff` runs it when it is missing
 (see `plan-check.md`).
 
 - `## Context`: the problem, and the code that causes it as `path:line`.

@@ -42,7 +42,7 @@ Never implement the plan in this session.
    `/usr/bin/python3 -I ~/.claude/hub/hub.py enqueue --plan <plan> --repo <repo> --title '<title>'`.
    Write each `'` in the title as `'\''`.
 6. **Plan check.** The script refuses a plan that has no plan check, or that changed after its
-   check. `/plan-job` records the check; a plan written without it has none. If the script
+   check. `/scope` records the check; a plan written without it has none. If the script
    refuses for one of these two reasons, ask with AskUserQuestion. The header is `Plan check`,
    the question is the script's message, and the options are:
    - `Run the plan check (Recommended)`: follow `~/.claude/hub/prompts/plan-check.md` with the
