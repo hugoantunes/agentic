@@ -67,13 +67,17 @@ Set it up once, from a clone of this repo:
 1. Run `cp -R skills ~/.claude/`. The hub calls `/tdd-ticket` and `/local-review` by these names,
    so the plugin install is not enough.
 2. Run `cp -R hub ~/.claude/hub`.
-3. Copy `hub/commands/hub.md` and `hub/commands/handoff.md` to `~/.claude/commands/`.
-4. In both command files, replace `~` with the absolute path of your home folder. I run them with
-   absolute paths; `~` in `allowed-tools` is untested.
-5. Add this line to `~/.claude/CLAUDE.md`: "Before writing a plan in plan mode, read
+3. Copy `hub/commands/hub.md`, `hub/commands/plan-job.md` and `hub/commands/handoff.md` to
+   `~/.claude/commands/`.
+4. Copy `hub/agents/plan-checker.md` to `~/.claude/agents/`. `/plan-job` and `/handoff` start this
+   agent to check a plan against the code.
+5. In the three command files and in `~/.claude/hub/prompts/plan-check.md`, replace `~` with the
+   absolute path of your home folder. I run them with absolute paths; `~` in `allowed-tools` is
+   untested.
+6. Add this line to `~/.claude/CLAUDE.md`: "Before writing a plan in plan mode, read
    `~/.claude/hub/prompts/plan-format.md` and follow it."
-6. Add the plan check to `~/.claude/settings.json`, with your own path. It refuses to leave plan
-   mode while the plan lacks `## Tests`, `## Decisions` or `## Out of scope`:
+7. Add the plan sections hook to `~/.claude/settings.json`, with your own path. It refuses to
+   leave plan mode while the plan lacks `## Tests`, `## Decisions` or `## Out of scope`:
 
    ```json
    "hooks": {
@@ -87,29 +91,37 @@ Set it up once, from a clone of this repo:
      ]
    }
    ```
-7. If the `claude` CLI is not at `~/.local/bin/claude`, set the `HUB_CLAUDE` environment variable
+8. If the `claude` CLI is not at `~/.local/bin/claude`, set the `HUB_CLAUDE` environment variable
    to its path.
-8. If a repo keeps database migrations, name their folder in `~/.claude/hub/repos.json`, for
+9. If a repo keeps database migrations, name their folder in `~/.claude/hub/repos.json`, for
    example `{"acme/widgets": {"migrations": "db/versions"}}`. The hub then rebases a PR when the
    base branch gains a migration.
-9. Run `python3 -I ~/.claude/hub/test_hub.py`. Every test must pass.
+10. Run `python3 -I ~/.claude/hub/test_hub.py`. Every test must pass.
 
 Then, each day:
 
 1. Open a session, the control session, and type `/hub`. It starts the hub and a board at
    `http://127.0.0.1:8765`. The hub stops when this session ends.
-2. For each job, open a second session inside the repo and write the plan in plan mode. The plan
-   must follow [`hub/prompts/plan-format.md`](hub/prompts/plan-format.md): the agents run headless,
-   so each behavior the plan leaves open comes back to you as a question.
-3. When plan mode asks "Ready to code?", press Esc. "Yes" starts coding in that session.
-4. Type `/handoff ABC-123`, or `/handoff` when there is no ticket. It stops when a `## Tests` item
-   names no test file or no assertion. Confirm the title, then close that session.
-5. The hub runs the developer, the reviewer and the documenter, then pushes the branch and opens
+2. For each job, open a second session inside the repo and type `/plan-job ABC-123`, or
+   `/plan-job` and what to build. It writes the plan with you in plan mode, in the format of
+   [`hub/prompts/plan-format.md`](hub/prompts/plan-format.md).
+3. `/plan-job` then starts a separate agent, the plan checker. It reads the plan and the code on
+   the base branch, and lists each behavior the plan leaves open or gets wrong. The agents run
+   headless, so each of those would come back to you later as a question.
+4. Answer each item in the menu. The session writes your answers into the plan and records the
+   plan check.
+5. If plan mode asks "Ready to code?", press Esc. "Yes" starts coding in that session.
+6. Type `/handoff ABC-123`, or `/handoff` when there is no ticket. It stops when a `## Tests` item
+   names no test file or no assertion. If the plan has no plan check, or changed after it,
+   `/handoff` offers to run the check or to hand the plan over unchecked.
+7. Confirm the title, then close that session.
+8. The hub runs the developer, the reviewer and the documenter, then pushes the branch and opens
    the PR.
-6. The hub then watches the PR. It reruns a failed CI run once and sends CI failures and review
+9. The hub then watches the PR. It reruns a failed CI run once and sends CI failures and review
    comments to the developer.
-7. Answer the hub in the control session. A question comes as a menu, and `go <id>` lifts a block.
-8. When the hub says `ready to merge`, type `merge <id>`. The hub never merges on its own.
+10. Answer the hub in the control session. A question comes as a menu, and `go <id>` lifts a
+    block.
+11. When the hub says `ready to merge`, type `merge <id>`. The hub never merges on its own.
 
 Don't edit a repo's checkout while its job runs. The hub works in that checkout, one job per repo
 at a time.
@@ -150,8 +162,12 @@ load it.
 - `hub.py`: a Python script with no model. It runs a developer, a reviewer and a documenter per
   job with `claude -p`, opens the PR, and watches CI and review comments until the PR is ready.
 - `board.py`: a live status page on `http://127.0.0.1:8765`.
-- `commands/`: `/hub` starts the hub and runs its commands; `/handoff` queues a plan.
-- `plan_check.py`: a hook that refuses a plan without the sections the agents need.
+- `commands/`: `/hub` starts the hub and runs its commands; `/plan-job` writes a plan and has it
+  checked; `/handoff` queues it.
+- `agents/plan-checker.md`: the agent that checks a plan against the code. The hub queues a plan
+  only after this plan check, unless you hand it over unchecked.
+- `plan_check.py`: a hook that refuses to leave plan mode while the plan lacks the sections the
+  agents need.
 - `DESIGN.md`: the design and the decisions as built.
 
 On GitHub the hub pushes the job's branch, opens the PR, reruns failed CI, rebases the branch on a

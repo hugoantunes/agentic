@@ -13,7 +13,7 @@ on the change at its next tick. `merge` alone acts at once, because only the use
 may merge.
 
 Files under $HUB_HOME (default: this script's folder):
-    state.json            jobs, checkout claims, the pause and usage-limit marks
+    state.json            jobs, checkout claims, the pause and usage-limit marks, the plan check stamps
     repos.json            optional; per GitHub slug, the repo's migrations path: {"acme/widgets": {"migrations": "db/versions"}}
     events.log            one line per event; `!` marks the ones for the user, which `watch` prints
     heartbeat             epoch of the last tick
@@ -26,7 +26,8 @@ Files under $HUB_HOME (default: this script's folder):
 
 Usage:
     hub.py run
-    hub.py enqueue --plan FILE --repo DIR --title TITLE [--base BRANCH]
+    hub.py stamp --plan FILE
+    hub.py enqueue --plan FILE --repo DIR --title TITLE [--base BRANCH] [--unchecked]
     hub.py status
     hub.py decide ID ANSWER...
     hub.py go [ID]
@@ -45,6 +46,7 @@ import contextlib
 import difflib
 import fcntl
 import functools
+import hashlib
 import json
 import os
 import re
@@ -78,7 +80,7 @@ GH = os.environ.get("HUB_GH") or "gh"
 
 
 class Role(NamedTuple):
-    """How one kind of spoke runs."""
+    """How one kind of spoke runs: a profile, kept in ROLES. Each role has the one under its own name; the developer has PR_ROUND too."""
 
     model: str
     effort: str
@@ -87,12 +89,15 @@ class Role(NamedTuple):
     advisor: bool
 
 
+PR_ROUND = "developer_pr"
 ROLES = {
-    "developer": Role("sonnet", "xhigh", "20", 120, advisor=True),
+    "developer": Role("opus", "xhigh", "30", 120, advisor=False),
+    PR_ROUND: Role("sonnet", "xhigh", "20", 120, advisor=False),
     "documenter": Role("sonnet", "high", "5", 30, advisor=True),
     "reviewer": Role("opus", "xhigh", "15", 90, advisor=False),
 }
 ADVISOR_SETTINGS = json.dumps({"advisorModel": "opus"})
+PLAN_CHECK_WAYS_OUT = "`/handoff` runs the plan check, and `--unchecked` skips it"
 PUBLISH = "publish"
 
 QUEUED, DEVELOPING, DOCUMENTING, REVIEWING = "queued", "developing", "documenting", "reviewing"
@@ -309,7 +314,7 @@ def clock_reset(match: re.Match) -> float:
 
 
 def empty_state() -> dict:
-    return {"jobs": {}, "checkouts": {}, "paused": False, "limit_until": 0, "last_github_poll": 0}
+    return {"jobs": {}, "checkouts": {}, "plan_checks": {}, "paused": False, "limit_until": 0, "last_github_poll": 0}
 
 
 def questions_as_text(hold: dict) -> None:
@@ -372,9 +377,19 @@ def trigger_path(job: dict, name: str) -> Path:
     return run_dir(job) / f"{job['seq'] + 1:02d}-{name}"
 
 
+def body_of(plan: Path) -> str:
+    """The plan file's text without the header the hub wrote."""
+    return HEADER.sub("", plan.read_text(), count=1)
+
+
+def body_hash(body: str) -> str:
+    """The hash a plan check stamp holds; blank lines around the body don't count, because writing the header drops them."""
+    return hashlib.sha256(body.strip().encode()).hexdigest()
+
+
 def plan_body(job: dict) -> str:
     """The job's plan without the header the hub wrote."""
-    return HEADER.sub("", Path(job["plan"]).read_text(), count=1)
+    return body_of(Path(job["plan"]))
 
 
 def plan_copy(job: dict) -> Path:
@@ -407,12 +422,26 @@ def release_checkout(state: dict, job: dict) -> None:
         del state["checkouts"][job["repo_path"]]
 
 
-def spoke_run(role: str, *args: str) -> dict:
-    return {"role": role, "args": list(args), "resume": ""}
+def spoke_run(role: str, *args: str, profile: str = "") -> dict:
+    """A fresh run of the role; `profile` names the ROLES entry it runs with when that is not the role's own."""
+    return {"role": role, "args": list(args), "resume": "", "profile": profile or role}
 
 
 def resume_run(job: dict, prompt: str) -> dict:
+    """A run that resumes the job's session, with the profile that session started with."""
     return {"role": job["session"]["role"], "args": [], "resume": prompt}
+
+
+def session_profile(session: dict) -> str:
+    """The ROLES entry the session started with; a session an older hub stored names none and has its role's."""
+    return session.get("profile", session["role"])
+
+
+def run_profile(job: dict, run: dict) -> str:
+    """The ROLES entry the run uses: a resume keeps its session's; a run an older hub stored names none and has its role's."""
+    if run["resume"]:
+        return session_profile(job["session"])
+    return run.get("profile", run["role"])
 
 
 def publish_run() -> dict:
@@ -469,25 +498,32 @@ def spoke_prompt(job: dict, run: dict) -> str:
     return fill(DOCUMENTER_PROMPT.read_text(), job)
 
 
-def spoke_command(job: dict, role: str, session_flags: list) -> list:
-    """The claude -p command line; --add-dir takes several values, so another flag follows it."""
-    profile = ROLES[role]
+def spoke_command(job: dict, role: str, profile: str, session_flags: list) -> list:
+    """The claude -p command line: the role gives the schema, the profile the model, effort, budget and advisor.
+
+    --add-dir takes several values, so another flag follows it.
+    """
+    flags = ROLES[profile]
     schema = json.dumps(json.loads(schema_path(role).read_text()))
     command = [
         CLAUDE, "-p", "--add-dir", str(run_dir(job)), str(Path(job["plan"]).parent),
         "--output-format", "json", "--json-schema", schema,
         "--permission-mode", "auto", "--permission-prompts", "none",
-        "--model", profile.model, "--effort", profile.effort, "--max-budget-usd", profile.budget_usd,
+        "--model", flags.model, "--effort", flags.effort, "--max-budget-usd", flags.budget_usd,
         *session_flags,
     ]
-    if profile.advisor:
+    if flags.advisor:
         command += ["--settings", ADVISOR_SETTINGS]
     return command
 
 
 def start_spoke(job: dict, run: dict) -> None:
-    """Start the run's spoke in the job's repo with its prompt on stdin; a fresh run gets a new session id, a resume reuses the last one."""
+    """Start the run's spoke in the job's repo with its prompt on stdin.
+
+    A fresh run gets a new session id and its own profile; a resume reuses the session's id and profile.
+    """
     role = run["role"]
+    profile = run_profile(job, run)
     session_id = job["session"]["session_id"] if run["resume"] else str(uuid.uuid4())
     session_flags = ["--resume", session_id] if run["resume"] else ["--session-id", session_id]
     job["seq"] += 1
@@ -496,17 +532,17 @@ def start_spoke(job: dict, run: dict) -> None:
     output_path = run_dir(job) / f"{stem}.out.json"
     errors_path = run_dir(job) / f"{stem}.err.log"
     prompt_path.write_text(spoke_prompt(job, run) + "\n")
-    command = spoke_command(job, role, session_flags)
+    command = spoke_command(job, role, profile, session_flags)
     with prompt_path.open() as stdin, output_path.open("w") as stdout, errors_path.open("w") as stderr:
         process = subprocess.Popen(command, cwd=job["repo_path"], stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True)
     PROCESSES[job["id"]] = process
     started = now()
     totals = job["session"].get("totals", NO_TOTALS) if run["resume"] else NO_TOTALS
     job["next_run"] = None
-    job["session"] = {"role": role, "session_id": session_id, "totals": totals}
+    job["session"] = {"role": role, "profile": profile, "session_id": session_id, "totals": totals}
     job["spoke"] = {
         "role": role, "session_id": session_id, "seq": job["seq"], "pid": process.pid, "resumed": bool(run["resume"]),
-        "started": started, "deadline": started + ROLES[role].timeout_minutes * 60,
+        "started": started, "deadline": started + ROLES[profile].timeout_minutes * 60,
         "output": str(output_path), "errors": str(errors_path),
     }
     with_args = f" with {' '.join(run['args'])}" if run["args"] else ""
@@ -601,7 +637,8 @@ def spoke_result(job: dict) -> Optional[dict]:
         if now() < spoke["deadline"]:
             return None
         stop_spoke(job)
-        return {"status": "failed", "summary": f"no result after {ROLES[spoke['role']].timeout_minutes} minutes; the hub stopped it"}
+        timeout = ROLES[session_profile(job["session"])].timeout_minutes
+        return {"status": "failed", "summary": f"no result after {timeout} minutes; the hub stopped it"}
     process = PROCESSES.pop(job["id"], None)
     returncode = process.returncode if process else None
     return classify(read_text(spoke["output"]), read_text(spoke["errors"]), returncode)
@@ -1512,7 +1549,7 @@ def comments_feedback(job: dict, comments: list) -> Feedback:
 
 
 def request_developer(job: dict, feedback: Feedback) -> None:
-    """Send one PR problem to the developer. A PR round starts here: the commits authored from now on are the round's."""
+    """Send one PR problem to the developer, on the PR_ROUND profile. A PR round starts here: the commits authored from now on are the round's."""
     pr = job["pr"]
     for list_name, key in feedback.marks:
         pr[list_name].append(key)
@@ -1520,7 +1557,7 @@ def request_developer(job: dict, feedback: Feedback) -> None:
     pr["waiting_on"] = []
     job["rounds"]["pr"] += 1
     job["developing_since"] = int(now())
-    advance(job, (DEVELOPING, spoke_run("developer", *feedback.args)))
+    advance(job, (DEVELOPING, spoke_run("developer", *feedback.args, profile=PR_ROUND)))
     event(job["id"], f"PR #{pr['number']}: {feedback.label}; developer round {job['rounds']['pr']}", notice=True)
 
 
@@ -1889,12 +1926,35 @@ def new_job(job_id: str, match: re.Match, title: str, plan: Path, repo: str, slu
     }
 
 
-def enqueue(plan_arg: str, repo_arg: str, title: str, base_arg: Optional[str] = None) -> dict:
-    """Write the plan header, add the job to the queue, and return the job."""
+def plan_file(plan_arg: str) -> Path:
+    """The plan's resolved path, which keys its plan check stamp; a path with no file is refused."""
     plan = Path(plan_arg).expanduser().resolve()
     if not plan.is_file():
         raise HubError(f"no plan at {plan}")
-    body = HEADER.sub("", plan.read_text(), count=1)
+    return plan
+
+
+def stamp(plan_arg: str) -> Path:
+    """Record that the plan had its plan check: the hash of its body as it is now, under its resolved path. Return that path."""
+    plan = plan_file(plan_arg)
+    with locked_state() as state:
+        state["plan_checks"][str(plan)] = body_hash(body_of(plan))
+    return plan
+
+
+def require_plan_check(state: dict, plan: Path, body: str) -> None:
+    """Refuse a plan with no plan check stamp, or with a body that changed after its stamp."""
+    stamped = state["plan_checks"].get(str(plan))
+    if stamped is None:
+        raise HubError(f"{plan} has no plan check; {PLAN_CHECK_WAYS_OUT}")
+    if stamped != body_hash(body):
+        raise HubError(f"{plan} changed after its plan check; {PLAN_CHECK_WAYS_OUT}")
+
+
+def enqueue(plan_arg: str, repo_arg: str, title: str, base_arg: Optional[str] = None, unchecked: bool = False) -> dict:
+    """Write the plan header, add the job to the queue, and return the job; `unchecked` queues a plan without its plan check."""
+    plan = plan_file(plan_arg)
+    body = body_of(plan)
     if not re.search(r"^## Tests\b", body, re.M):
         raise HubError(f"{plan} has no `## Tests` section; the developer implements it as written")
     match = TITLE.match(title)
@@ -1907,12 +1967,15 @@ def enqueue(plan_arg: str, repo_arg: str, title: str, base_arg: Optional[str] = 
         for job in state["jobs"].values():
             if job["plan"] == str(plan) and job["state"] != MERGED:
                 raise HubError(f"{plan} is already job {job['id']} ({job['state']})")
+        if not unchecked:
+            require_plan_check(state, plan, body)
         job_id = unique(match["ticket"] or short_name(match["subject"]), state["jobs"])
         branch = unique_branch(repo, branch_name(match), state)
         plan.write_text(plan_header(job_id, match, title, repo, base) + body)
         job = new_job(job_id, match, title, plan, repo, slug, base, branch)
         state["jobs"][job_id] = job
-        event(job_id, f"queued: {title}; branch {branch} in {repo}, from origin/{base}", notice=True)
+        skipped = " (no plan check)" if unchecked else ""
+        event(job_id, f"queued: {title}; branch {branch} in {repo}, from origin/{base}{skipped}", notice=True)
     return job
 
 
@@ -2365,11 +2428,14 @@ def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="hub.py", description="The agent hub; DESIGN.md is the spec.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("run", help="loop until stopped: settle and start spokes, poll PRs, write the heartbeat")
+    stamp_parser = commands.add_parser("stamp", help="record that a plan had its plan check, as the plan is now (/plan-job and /handoff run this)")
+    stamp_parser.add_argument("--plan", required=True)
     enqueue_parser = commands.add_parser("enqueue", help="write the plan header and queue the job (/handoff runs this)")
     enqueue_parser.add_argument("--plan", required=True)
     enqueue_parser.add_argument("--repo", required=True)
     enqueue_parser.add_argument("--title", required=True, help="`<type>/<TICKET>: <subject>` or `<type>: <subject>`")
     enqueue_parser.add_argument("--base", help="default: origin's default branch")
+    enqueue_parser.add_argument("--unchecked", action="store_true", help="queue the plan without its plan check")
     commands.add_parser("status", help="the hub, review-watch and every open job")
     decide_parser = commands.add_parser("decide", help="answer a job's question and resume its spoke")
     decide_parser.add_argument("job")
@@ -2399,8 +2465,10 @@ def main() -> None:
             print(status_text(load_state()))
         elif options.command == "plan-diff":
             print(plan_diff_text(find_job(load_state(), options.job)))
+        elif options.command == "stamp":
+            print(f"plan check recorded for {stamp(options.plan)}")
         elif options.command == "enqueue":
-            print_enqueued(enqueue(options.plan, options.repo, options.title, options.base))
+            print_enqueued(enqueue(options.plan, options.repo, options.title, options.base, options.unchecked))
         else:
             with locked_state() as state:
                 STATE_COMMANDS[options.command](state, options)

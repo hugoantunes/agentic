@@ -291,8 +291,14 @@ class HubTest(unittest.TestCase):
     def runs(self, job_id: str = "ABC-400") -> list:
         return [json.loads(line) for line in (self.home / "runs" / job_id / "runs.jsonl").read_text().splitlines()]
 
+    def profile(self, call: dict) -> list:
+        """The model, effort and budget cap a spoke call ran with."""
+        return [call["args"][call["args"].index(flag) + 1] for flag in ("--model", "--effort", "--max-budget-usd")]
+
     def enqueue(self, title: str = TITLE, plan: Path = None) -> dict:
-        return self.hub.enqueue(str(plan or self.plan), self.repo, title)
+        plan = plan or self.plan
+        self.hub.stamp(str(plan))
+        return self.hub.enqueue(str(plan), self.repo, title)
 
     def job(self, job_id: str = "ABC-400") -> dict:
         return self.hub.load_state()["jobs"][job_id]
@@ -360,6 +366,27 @@ class EnqueueTest(HubTest):
         with self.assertRaisesRegex(self.hub.HubError, "already job ABC-400"):
             self.enqueue()
 
+    def test_refuses_a_plan_with_no_plan_check_or_changed_after_it_unless_unchecked(self):
+        ways_out = "`/handoff` runs the plan check, and `--unchecked` skips it"
+        self.control(lambda state: state.pop("plan_checks"))
+        with self.assertRaisesRegex(self.hub.HubError, re.escape(f"{self.plan} has no plan check; {ways_out}")):
+            self.hub.enqueue(str(self.plan), self.repo, TITLE)
+
+        self.hub.stamp(str(self.plan))
+        self.plan.write_text(f"---\nstatus: draft\n---\n\n{PLAN_BODY}\n")
+        self.hub.enqueue(str(self.plan), self.repo, TITLE)
+
+        other, title = self.make_plan("other.md"), "fix/ABC-401: another change"
+        self.hub.stamp(str(other))
+        other.write_text(PLAN_BODY.replace("Filter them.", "Hide them in the query."))
+        with self.assertRaisesRegex(self.hub.HubError, re.escape(f"{other} changed after its plan check; {ways_out}")):
+            self.hub.enqueue(str(other), self.repo, title)
+        self.assertEqual((list(self.hub.load_state()["jobs"]), other.read_text().startswith("---")), (["ABC-400"], False))
+
+        self.hub.enqueue(str(other), self.repo, title, unchecked=True)
+        queued = [line.split("origin/master")[1] for line in self.events().splitlines() if ": queued: " in line]
+        self.assertEqual(queued, ["", " (no plan check)"])
+
 
 class PipelineTest(HubTest):
     def test_happy_path_from_queue_to_merge(self):
@@ -387,18 +414,15 @@ class PipelineTest(HubTest):
         self.assertEqual(re.findall(r"\{(?:plan|repo|branch|base|title|id)\}", documenter_prompt), [])
         self.assertEqual(calls[1]["prompt"], f"/local-review --branch --headless --plan {self.plan}\n")
         developer_args, reviewer_args, documenter_args = calls[0]["args"], calls[1]["args"], calls[2]["args"]
-        self.assertEqual(
-            [documenter_args[documenter_args.index(flag) + 1] for flag in ("--model", "--effort", "--max-budget-usd")],
-            ["sonnet", "high", "5"],
-        )
+        self.assertEqual(self.profile(calls[2]), ["sonnet", "high", "5"])
         self.assertIn('{"advisorModel": "opus"}', documenter_args)
         documenter_schema = json.loads(documenter_args[documenter_args.index("--json-schema") + 1])
         reviewer_schema = json.loads(reviewer_args[reviewer_args.index("--json-schema") + 1])
         self.assertIn("needs_fix", documenter_schema["properties"]["status"]["enum"])
         self.assertEqual(documenter_schema["properties"]["fix_requests"], reviewer_schema["properties"]["fix_requests"])
         self.assertIn("fix_requests", documenter_schema["required"])
-        self.assertEqual(developer_args[developer_args.index("--model") + 1], "sonnet")
-        self.assertIn('{"advisorModel": "opus"}', developer_args)
+        self.assertEqual(self.profile(calls[0]), ["opus", "xhigh", "30"])
+        self.assertNotIn("--settings", developer_args)
         self.assertEqual(reviewer_args[reviewer_args.index("--model") + 1], "opus")
         self.assertNotIn("--settings", reviewer_args)
         self.assertEqual(reviewer_schema["properties"]["status"]["enum"][1], "needs_fix")
@@ -506,6 +530,7 @@ class ReviewRoundsTest(HubTest):
         self.assertIn("the full suite did not run on the committed tree (skill suite only)", self.job()["waiting"]["reason"])
         self.assertIn("`go ABC-400` runs the documenter", self.events())
         self.assertEqual([call["role"] for call in self.calls()], ["developer", "reviewer"])
+        self.control(lambda state: state["jobs"]["ABC-400"]["waiting"]["next_run"].pop("profile"))
         self.control(self.hub.go, "ABC-400")
         self.tick_until(lambda job: job["state"] == "pr_open")
         self.assertEqual([call["role"] for call in self.calls()], ["developer", "reviewer", "documenter"])
@@ -565,6 +590,8 @@ class PullRequestTest(HubTest):
         self.assertEqual((job["state"], job["rounds"]["pr"]), ("developing", 1))
         developer = [call for call in self.calls() if call["role"] == "developer"][-1]
         self.assertIn("--ci-log ", developer["prompt"])
+        self.assertEqual(self.profile(developer), ["sonnet", "xhigh", "20"])
+        self.assertNotIn("--settings", developer["args"])
         log_path = developer["prompt"].split("--ci-log ")[1].strip()
         self.assertIn("log of run 555", Path(log_path).read_text())
 
@@ -922,7 +949,8 @@ class PullRequestTest(HubTest):
         gap = "1 migration commit behind master, and the branch adds a migration"
         self.assertEqual(self.job()["pr"]["waiting_on"][1], f"{gap}; the developer reorders the branch's migration once the rest is settled")
 
-        self.script(developer=[{"result": {"status": "needs_decision", "questions": ["1. Which migration comes first?"]}}])
+        question = {"result": {"status": "needs_decision", "questions": ["1. Which migration comes first?"]}}
+        self.script(developer=[question, {"result": {"status": "failed", "summary": "stop"}}])
         self.green_view(job["pushed_sha"])
         self.tick()
         after = self.job()
@@ -931,6 +959,14 @@ class PullRequestTest(HubTest):
         self.assertTrue(developer["prompt"].endswith("--migrations\n"))
         self.assertIn(f"! ABC-400: PR #100: {gap}; developer round 1", self.events())
         self.assertNotIn("rebased PR #100", self.events())
+
+        self.tick()
+        self.control(lambda state: self.hub.decide(self.hub.find_job(state, "ABC-400"), "the base's"))
+        self.tick()
+        resumed = self.calls()[-1]
+        self.assertEqual((resumed["resumed"], resumed["session"]), (True, developer["session"]))
+        self.assertEqual(self.profile(resumed), ["sonnet", "xhigh", "20"])
+        self.assertEqual((self.job()["session"]["role"], self.runs()[-1]["role"]), ("developer", "developer"))
 
     def developer_runs(self) -> int:
         return len([call for call in self.calls() if call["role"] == "developer"])
@@ -1168,11 +1204,13 @@ class BlockTest(HubTest):
         self.assertEqual(job["state"], "waiting_on_you")
         self.assertIn("no result after 0 minutes", job["waiting"]["reason"])
         self.assertEqual([(entry["status"], entry["cost_usd"]) for entry in self.runs()], [("failed", None)])
+        self.control(lambda state: state["jobs"]["ABC-400"]["session"].pop("profile"))
         self.control(self.hub.go, "ABC-400")
         self.tick()
         first, resumed = self.calls()
         self.assertTrue(resumed["resumed"])
         self.assertEqual(resumed["session"], first["session"])
+        self.assertEqual(self.profile(resumed), ["opus", "xhigh", "30"])
 
     def wait_for_transcript(self, text: str, count: int = 1):
         deadline = time.monotonic() + 10

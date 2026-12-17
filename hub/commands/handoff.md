@@ -2,7 +2,7 @@
 description: Hand a plan to the agent hub, from the planner session or the control session — propose the commit and PR title, write the plan header, and queue the job. Args — optional ticket key, optional plan file.
 argument-hint: "[TICKET-KEY] [plan file]"
 disable-model-invocation: true
-allowed-tools: Read, Grep, Glob, AskUserQuestion, Bash(git rev-parse:*), Bash(git log:*), Bash(/usr/bin/python3 -I ~/.claude/hub/hub.py enqueue:*)
+allowed-tools: Read, Grep, Glob, Agent, AskUserQuestion, Bash(git rev-parse:*), Bash(git log:*), Bash(/usr/bin/python3 -I ~/.claude/hub/hub.py enqueue:*), Bash(/usr/bin/python3 -I ~/.claude/hub/hub.py stamp:*)
 ---
 
 Hand a plan to the agent hub. The hub runs the developer, reviewer and documenter, then opens the
@@ -17,7 +17,7 @@ Never implement the plan in this session.
 
    If none applies, or several files name the key, ask me with AskUserQuestion, listing the
    newest plans by first heading.
-2. **Check.** Read the plan against `~/.claude/hub/prompts/plan-format.md`.
+2. **Format.** Read the plan against `~/.claude/hub/prompts/plan-format.md`.
    - If it has no `## Tests`, `## Decisions` or `## Out of scope` section, stop and name the
      missing section: the developer implements `## Tests` as written, and the agents treat the
      other two as settled.
@@ -41,5 +41,14 @@ Never implement the plan in this session.
 5. **Queue.** Run
    `/usr/bin/python3 -I ~/.claude/hub/hub.py enqueue --plan <plan> --repo <repo> --title '<title>'`.
    Write each `'` in the title as `'\''`.
-6. **Report.** Print the script's output as is, then one line: close this session. If the script
-   fails, print its message and stop.
+6. **Plan check.** The script refuses a plan that has no plan check, or that changed after its
+   check. `/plan-job` records the check; a plan written without it has none. If the script
+   refuses for one of these two reasons, ask with AskUserQuestion. The header is `Plan check`,
+   the question is the script's message, and the options are:
+   - `Run the plan check (Recommended)`: follow `~/.claude/hub/prompts/plan-check.md` with the
+     plan and the repo of steps 1 and 3, then run the command of step 5 again.
+   - `Hand over unchecked`: run the command of step 5 again with `--unchecked` added.
+
+   If I dismiss the menu, queue nothing.
+7. **Report.** Print the script's output as is, then one line: close this session. If the script
+   fails for another reason, print its message and stop.
