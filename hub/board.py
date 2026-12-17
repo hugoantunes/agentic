@@ -51,6 +51,7 @@ INDEX_SECONDS = 10
 INDEX_STALE_SECONDS = 60
 MESSAGE_CHARS = 400
 SUMMARY_CHARS = 300
+CONCLUSION_CHARS = 1000
 JOB_EVENTS = 1000
 RECENT_EVENTS = 5
 ROW_CHARS = 60
@@ -64,6 +65,7 @@ MATCH_KINDS = {"job": "plan", "run": "result", "event": "event", "session": "ses
 SESSION_BODY_CHARS = 200_000
 REVIEW_HEAD_LINES = 40
 HISTORY_PATH = hub.HUB_HOME / "history.db"
+REVIEWS_PATH = hub.HUB_HOME / "reviews.jsonl"
 BOARD_PID = hub.HUB_HOME / "board.pid"
 STARTED = time.time()
 HUB_CODE = Path(hub.__file__).resolve()
@@ -196,8 +198,8 @@ def file_changed(connection: sqlite3.Connection, path: Path) -> bool:
 
 
 def read_transcript(path: Path) -> dict:
-    """A session's start time, its slash-command arguments and what it said to the reader."""
-    started, arguments, texts = 0.0, "", []
+    """A session's start time, its slash-command arguments, what it said to the reader and whether the last of that is an API error."""
+    started, arguments, texts, api_error = 0.0, "", [], False
     for line in hub.read_text(str(path)).splitlines():
         record = hub.session_output(line)
         if not started and record.get("timestamp"):
@@ -208,7 +210,8 @@ def read_transcript(path: Path) -> dict:
         text = hub.record_text(record)
         if text:
             texts.append(text)
-    return {"started": started or path.stat().st_mtime, "arguments": arguments, "texts": texts}
+            api_error = bool(record.get("isApiErrorMessage"))
+    return {"started": started or path.stat().st_mtime, "arguments": arguments, "texts": texts, "api_error": api_error}
 
 
 def session_body(texts: list) -> str:
@@ -237,11 +240,32 @@ def is_review_session(path: Path) -> bool:
     return False
 
 
-def index_reviews(connection: sqlite3.Connection) -> None:
-    """Index the sessions that ran /review, as review-watch does, from the transcripts of its working folder."""
-    if not REVIEW_SESSIONS.is_dir():
-        return
-    for path in REVIEW_SESSIONS.glob("*.jsonl"):
+def kept_reviews() -> dict:
+    """Each review's line of reviews.jsonl, by session. A line that is no review record stops the pass, so a rewrite can't drop it."""
+    kept = {}
+    for number, line in enumerate(hub.read_text(str(REVIEWS_PATH)).splitlines(), 1):
+        record = hub.session_output(line)
+        if not record.get("session"):
+            raise ValueError(f"{REVIEWS_PATH.name} line {number} is not a review record")
+        kept[record["session"]] = record
+    return kept
+
+
+def keep_reviews(kept: dict) -> None:
+    """Write reviews.jsonl whole, oldest review first, then swap it in, so a stop midway leaves the old file."""
+    lines = [json.dumps(record, ensure_ascii=False) for record in sorted(kept.values(), key=lambda record: record["at"])]
+    temporary = REVIEWS_PATH.with_suffix(".tmp")
+    temporary.write_text("".join(line + "\n" for line in lines))
+    temporary.replace(REVIEWS_PATH)
+
+
+def index_review_transcripts(connection: sqlite3.Connection) -> dict:
+    """Index the review sessions whose transcript changed. Returns, by session, the line to keep for each that concluded.
+
+    The conclusion is the session's last message; a session that ends on an API error has none.
+    """
+    concluded = {}
+    for path in REVIEW_SESSIONS.glob("*.jsonl") if REVIEW_SESSIONS.is_dir() else ():
         if not file_changed(connection, path) or not is_review_session(path):
             continue
         transcript = read_transcript(path)
@@ -250,6 +274,34 @@ def index_reviews(connection: sqlite3.Connection) -> None:
         ref = f"{found.group(1)}#{found.group(2)}" if found else path.stem
         summary = hub.one_line(transcript["texts"][-1], SUMMARY_CHARS) if transcript["texts"] else ""
         upsert(connection, f"review:{path.stem}", "review", ref, transcript["started"], f"review {ref}", summary, session_body(transcript["texts"]), url)
+        if transcript["texts"] and not transcript["api_error"]:
+            started = datetime.fromtimestamp(transcript["started"]).isoformat(" ", "seconds")
+            conclusion = hub.one_line(transcript["texts"][-1], CONCLUSION_CHARS)
+            concluded[path.stem] = {"at": started, "pr": ref, "conclusion": conclusion, "url": url, "session": path.stem}
+    return concluded
+
+
+def restore_reviews(connection: sqlite3.Connection, kept: dict) -> None:
+    """Index, from its kept line, each review the index lacks: its transcript is gone, so its conclusion is its whole text."""
+    indexed = {row["source"] for row in connection.execute("SELECT source FROM entries WHERE kind = 'review'")}
+    for session, record in kept.items():
+        if f"review:{session}" not in indexed:
+            at = datetime.fromisoformat(record["at"]).timestamp()
+            summary = hub.one_line(record["conclusion"], SUMMARY_CHARS)
+            upsert(connection, f"review:{session}", "review", record["pr"], at, f"review {record['pr']}", summary, record["conclusion"], record["url"])
+
+
+def index_reviews(connection: sqlite3.Connection) -> None:
+    """Index the sessions that ran /review, as review-watch does, from the transcripts of its working folder.
+
+    reviews.jsonl keeps each review's conclusion, because Claude Code deletes the transcript after some weeks.
+    """
+    kept = kept_reviews()
+    concluded = index_review_transcripts(connection)
+    if any(kept.get(session) != record for session, record in concluded.items()):
+        kept |= concluded
+        keep_reviews(kept)
+    restore_reviews(connection, kept)
 
 
 class SourcesFailed(Exception):

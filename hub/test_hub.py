@@ -1381,14 +1381,14 @@ class BoardTest(HubTest):
         """The page without its stylesheet and script."""
         return page.split("<script>")[0].split("</style>")[1]
 
-    def write_review(self, number: int, text: str):
+    def write_review(self, number: int, text: str, **marks):
         folder = self.board.REVIEW_SESSIONS
         folder.mkdir(parents=True, exist_ok=True)
         moment = iso(datetime.now(timezone.utc))
         command = f"<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>xhigh https://github.com/acme/widgets/pull/{number} --approve --notify</command-args>"
         records = [
             {"type": "user", "timestamp": moment, "message": {"role": "user", "content": command}},
-            {"type": "assistant", "timestamp": moment, "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}},
+            {"type": "assistant", "timestamp": moment, "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}, **marks},
         ]
         (folder / f"review-{number}.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
 
@@ -1523,6 +1523,33 @@ class BoardTest(HubTest):
         self.assertEqual(results.count('<div class="group-match">'), 1)
         self.assertIn("<strong>ABC-400 fix/ABC-400: hide archived projects in the list</strong>", results)
         self.assertIn("Search · 1 job, 0 reviews match", results)
+
+    def test_a_review_conclusion_is_kept_in_reviews_jsonl_and_restores_the_review_once_its_transcript_and_the_history_are_gone(self):
+        kept = self.home / "reviews.jsonl"
+        conclusion = "Not ready: https://github.com/acme/widgets/pull/7 2 findings."
+        self.write_review(7, "Reading the diff.")
+        self.write_review(8, "You've hit your spend limit", isApiErrorMessage=True)
+        self.board.index_all(self.history)
+        self.write_review(7, "Not ready: https://github.com/acme/widgets/pull/7\n\n2 findings.")
+        self.board.index_all(self.history)
+        records = [json.loads(line) for line in kept.read_text().splitlines()]
+        self.assertEqual([(record["pr"], record["conclusion"]) for record in records], [("acme/widgets#7", conclusion)])
+        self.history.close()
+        shutil.rmtree(self.board.REVIEW_SESSIONS)
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{self.board.HISTORY_PATH}{suffix}").unlink(missing_ok=True)
+        self.board.index_pass()
+        self.history = self.board.connect()
+        restored = self.board.search(self.history, "findings")
+        self.assertEqual([(row["ref"], row["url"], row["body"]) for row in restored], [("acme/widgets#7", "https://github.com/acme/widgets/pull/7", conclusion)])
+        self.assertAlmostEqual(restored[0]["at"], time.time(), delta=60)
+        self.assertEqual(self.board.search(self.history, "spend"), [])
+        with kept.open("a") as lines:
+            lines.write("not a record\n")
+        self.write_review(9, "Approved: no findings.")
+        self.board.index_pass()
+        self.assertIn("history index: reviews: ValueError: reviews.jsonl line 2 is not a review record", self.board.alerts_region(self.hub.load_state()))
+        self.assertEqual(kept.read_text().splitlines()[1], "not a record")
 
     def test_a_pr_card_says_what_github_waits_on_then_asks_for_the_merge_and_leaves_once_merged(self):
         job = self.reach_pr_open()
