@@ -123,6 +123,8 @@ Then, each day:
     block.
 11. When the hub says `ready to merge`, type `merge <id>`. The hub never merges on its own.
 
+To get a browser notification when a job needs you, press `Notify me in the browser` on the board.
+
 Don't edit a repo's checkout while its job runs. The hub works in that checkout, one job per repo
 at a time.
 
@@ -161,7 +163,8 @@ load it.
 
 - `hub.py`: a Python script with no model. It runs a developer, a reviewer and a documenter per
   job with `claude -p`, opens the PR, and watches CI and review comments until the PR is ready.
-- `board.py`: a live status page on `http://127.0.0.1:8765`.
+- `board.py`: a live status page on `http://127.0.0.1:8765`, with a search over past jobs, runs
+  and reviews.
 - `commands/`: `/hub` starts the hub and runs its commands; `/scope` writes a plan and has it
   checked; `/handoff` queues it.
 - `agents/plan-checker.md`: the agent that checks a plan against the code. The hub queues a plan
@@ -173,6 +176,10 @@ load it.
 On GitHub the hub pushes the job's branch, opens the PR, reruns failed CI, rebases the branch on a
 conflict, and posts the developer's replies to review comments under your account. It merges only
 when you type `merge <id>`.
+
+The hub and the board keep their data in `~/.claude/hub`: `state.json`, `events.log`, `runs/`,
+`history.db` and `reviews.jsonl`. Don't delete `reviews.jsonl`. It holds the only copy of a review's
+conclusion once Claude Code has deleted the review's transcript.
 
 It needs `gh`, the `claude` CLI and Python 3.9; it uses the standard library only.
 [Run the agent hub](#run-the-agent-hub) has the setup and the daily steps.
