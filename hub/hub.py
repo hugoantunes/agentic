@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Run planned jobs through developer, documenter and reviewer spokes, then take each PR to a typed merge.
+"""Run planned jobs through developer, reviewer and documenter spokes, then take each PR to a typed merge.
 
 DESIGN.md next to this script is the spec. The hub has no model. Each step of a job is a spoke: one
 headless `claude -p` run that returns JSON matching its role's schema in schemas/. The hub reads the
@@ -14,6 +14,7 @@ may merge.
 
 Files under $HUB_HOME (default: this script's folder):
     state.json            jobs, checkout claims, the pause and usage-limit marks
+    repos.json            optional; per GitHub slug, the repo's migrations path: {"acme/widgets": {"migrations": "db/versions"}}
     events.log            one line per event; `!` marks the ones for the user, which `watch` prints
     heartbeat             epoch of the last tick
     hub.pid               the running loop
@@ -59,6 +60,7 @@ from zoneinfo import ZoneInfo
 
 HUB_HOME = Path(os.environ.get("HUB_HOME") or Path(__file__).resolve().parent)
 STATE_PATH = HUB_HOME / "state.json"
+REPOS_PATH = HUB_HOME / "repos.json"
 LOCK_PATH = HUB_HOME / "state.lock"
 EVENTS_PATH = HUB_HOME / "events.log"
 HEARTBEAT_PATH = HUB_HOME / "heartbeat"
@@ -103,6 +105,7 @@ USAGE_COUNTERS = (
     "cacheCreationEphemeral5mInputTokens", "cacheCreationEphemeral1hInputTokens", "thinkingTokens", "webSearchRequests", "costUSD",
 )
 NO_TOTALS = {"cost_usd": 0, "model_usage": {}, "advisor_calls": 0}
+NO_USAGE = {"cost_usd": None, "model_usage": {}, "advisor_calls": 0}
 
 MAX_ERRORS = 3
 TICK_SECONDS = 30
@@ -126,6 +129,7 @@ NOTICE, INFO = "!", "-"
 
 PR_FIELDS = "state,headRefOid,mergeStateStatus,reviewDecision,statusCheckRollup"
 REBASE_STATES = frozenset({"BEHIND", "DIRTY"})
+MERGE_STATE_UNKNOWN = "UNKNOWN"
 FAILED_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"})
 PASSED_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 STOPWORDS = frozenset("a an and at by for from in is it of on or the to when with".split())
@@ -138,7 +142,7 @@ HEADER = re.compile(r"\A---\n.*?\n---\n+", re.S)
 GITHUB_REMOTE = re.compile(r"github\.com[:/](?P<slug>[\w.-]+/[\w.-]+?)(?:\.git)?/?$")
 ACTIONS_RUN = re.compile(r"/actions/runs/(\d+)")
 COMMENT_ID = re.compile(r"(\d+)\D*$")
-PR_EXTRAS = {"waiting_on": list, "updated": bool, "pending_replies": dict, "retried": dict}
+PR_EXTRAS = {"waiting_on": list, "pending_replies": dict, "retried": dict, "rebase_rounds": list, "repos_note": str}
 RERUN_BUSY = "already running"
 COMMIT_END = "\x1e"
 THREADS_QUERY = (
@@ -378,8 +382,20 @@ def plan_copy(job: dict) -> Path:
     return run_dir(job) / "plan.md"
 
 
+def checkout_holder(state: dict, job: dict) -> str:
+    """The id of the other job that holds the checkout of this job's repo, or ""."""
+    holder = state["checkouts"].get(job["repo_path"])
+    return "" if holder in (None, job["id"]) else holder
+
+
 def checkout_free(state: dict, job: dict) -> bool:
-    return state["checkouts"].get(job["repo_path"]) in (None, job["id"])
+    return not checkout_holder(state, job)
+
+
+def held_checkout(state: dict, job: dict) -> str:
+    """What `status` says while another job holds the checkout of this job's repo; "" when the checkout is free."""
+    holder = checkout_holder(state, job)
+    return f"waits for the checkout of {job['repo_path']}, held by {holder}" if holder else ""
 
 
 def claim_checkout(state: dict, job: dict) -> None:
@@ -564,7 +580,7 @@ def transcript_result(spoke: dict) -> Optional[tuple]:
 def hung_result(job: dict) -> Optional[dict]:
     """The result of a spoke still alive EXIT_GRACE_SECONDS after its transcript recorded it; the hub stops the spoke. Else None.
 
-    The run's cost and model usage come only with the envelope, so they stay with the session's totals for the next resume.
+    The run's cost and model usage come only with the envelope, so the run records an unknown cost and they stay with the session's totals for the next resume.
     """
     spoke = job["spoke"]
     found = transcript_result(spoke)
@@ -572,7 +588,7 @@ def hung_result(job: dict) -> Optional[dict]:
         return None
     stop_spoke(job)
     event(job["id"], f"the {spoke['role']} returned its result but did not exit; the hub stopped it and took the result from its session transcript")
-    return {**found[0], "cost_usd": 0, "model_usage": {}}
+    return {**found[0], **NO_USAGE}
 
 
 def spoke_result(job: dict) -> Optional[dict]:
@@ -633,13 +649,14 @@ def run_share(job: dict, result: dict) -> dict:
     """The run's own cost, model usage and advisor calls.
 
     A resumed session's envelope reports the whole session's cost and modelUsage, and its transcript holds every
-    earlier advisor call, so the hub keeps the session's totals and subtracts them. A run with no envelope
-    (timeout, crash) leaves the totals as they were; the next resume's share then includes its spend.
+    earlier advisor call, so the hub keeps the session's totals and subtracts them. A run with no usage in an
+    envelope (timeout, crash, a result taken from the transcript) has an unknown cost, None, and leaves the
+    totals as they were; the next resume's share then includes its spend.
     """
     session = job["session"]
     before = session.get("totals", NO_TOTALS)
     if not result.get("model_usage"):
-        return {**result, "cost_usd": 0, "model_usage": {}, "advisor_calls": 0}
+        return {**result, **NO_USAGE}
     totals = {"cost_usd": result["cost_usd"], "model_usage": result["model_usage"], "advisor_calls": advisor_calls(session["session_id"])}
     session["totals"] = totals
     return {
@@ -669,12 +686,12 @@ def classify(stdout: str, stderr: str, returncode: Optional[int]) -> dict:
 
 
 def record_run(job: dict, spoke: dict, result: dict) -> None:
-    """Append the run's cost, advisor calls and modelUsage to runs.jsonl, for the trial's measurements."""
+    """Append the run's cost, advisor calls and modelUsage to runs.jsonl, for the trial's measurements; an unknown cost is null."""
     entry = {
         "job": job["id"], "seq": spoke["seq"], "role": spoke["role"], "session_id": spoke["session_id"],
         "resumed": spoke["resumed"], "started": spoke["started"], "ended": now(), "status": result["status"],
-        "summary": result.get("summary", ""), "cost_usd": result.get("cost_usd", 0),
-        "advisor_calls": result.get("advisor_calls", 0), "model_usage": result.get("model_usage", {}),
+        "summary": result.get("summary", ""), "cost_usd": result["cost_usd"],
+        "advisor_calls": result["advisor_calls"], "model_usage": result["model_usage"],
     }
     with (run_dir(job) / "runs.jsonl").open("a") as runs:
         runs.write(json.dumps(entry) + "\n")
@@ -685,26 +702,46 @@ def settle(state: dict, job: dict, result: dict) -> None:
     job["spoke"] = None
     result = run_share(job, result)
     role = spoke["role"]
-    cost = float(result.get("cost_usd") or 0)
-    job["cost_usd"] = round(job["cost_usd"] + cost, 4)
+    cost = result["cost_usd"]
+    job["cost_usd"] = round(job["cost_usd"] + (cost or 0), 4)
     record_run(job, spoke, result)
+    price = "cost unknown" if cost is None else f"${cost:.2f}"
     advisor = f", {result['advisor_calls']} advisor calls" if result.get("advisor_calls") else ""
-    event(job["id"], f"{role} {result['status']} after {minutes(now() - spoke['started'])}, ${cost:.2f}{advisor}: {result.get('summary', '')}")
+    event(job["id"], f"{role} {result['status']} after {minutes(now() - spoke['started'])}, {price}{advisor}: {result.get('summary', '')}")
     if result["status"] in ("done", "needs_fix"):
-        job["network_retried"] = False
+        job["network_retried"] = job["docker_retried"] = False
     SETTLERS[result["status"]](state, job, role, result)
+
+
+def skips_documenter(job: dict) -> bool:
+    """Log why the documenter's turn is skipped and return True; return False when it runs.
+
+    Once the PR is open, the documenter runs only when the round's commits carry a `- ` bullet: the
+    developer writes one per behavior change, so a round without one changed no behavior. The round's
+    commits are those authored since the hub sent the round's PR problem to the developer; after a
+    requeue they are the whole branch. The checkout must be on the job's branch.
+    """
+    if not documenter_ready():
+        event(job["id"], "documenter skipped: prompts/documenter.md or schemas/documenter.json is missing (build list item 4)", notice=True)
+        return True
+    if job["pr"] and not branch_bullets(job, job.get("developing_since", 0)):
+        event(job["id"], "documenter skipped: the round's commits carry no `- ` bullet, so the round changed no behavior")
+        return True
+    return False
 
 
 def step_after(job: dict) -> tuple:
     """The stage and run that follow a finished step of the job's current stage.
 
-    Once the PR is open, a round skips the reviewer: cubic and the PR's reviewers review it on GitHub.
+    Before the PR opens the order is developer, reviewer, documenter, push. Once the PR is open, a
+    round skips the reviewer: cubic and the PR's reviewers review it on GitHub. `start_next` turns a
+    documenter run with nothing to document into the push.
     """
-    if job["state"] == DEVELOPING and documenter_ready():
-        return DOCUMENTING, spoke_run("documenter")
-    if job["state"] == REVIEWING or job["pr"]:
-        return REVIEWING, publish_run()
-    return REVIEWING, spoke_run("reviewer")
+    if job["state"] == DOCUMENTING:
+        return DOCUMENTING, publish_run()
+    if job["state"] == DEVELOPING and not job["pr"]:
+        return REVIEWING, spoke_run("reviewer")
+    return DOCUMENTING, spoke_run("documenter")
 
 
 def clean_after(job: dict, role: str, step: tuple) -> bool:
@@ -745,8 +782,6 @@ def on_done(state: dict, job: dict, role: str, result: dict) -> None:
         keep_report(job, result["report"])
     if role == "reviewer":
         note_reviewed(job)
-    if job["state"] == DEVELOPING and not documenter_ready():
-        event(job["id"], "documenter skipped: prompts/documenter.md or schemas/documenter.json is missing (build list item 4)", notice=True)
     step = step_after(job)
     if not clean_after(job, role, step):
         return
@@ -766,8 +801,8 @@ def keep_report(job: dict, report: str) -> None:
     event(job["id"], f"review report: {kept if source.is_file() else report}")
 
 
-def fix_requests_text(result: dict) -> str:
-    lines = [f"# Reviewer findings: {result.get('summary', '')}", ""]
+def fix_requests_text(role: str, result: dict) -> str:
+    lines = [f"# {role.capitalize()} findings: {result.get('summary', '')}", ""]
     for number, request in enumerate(result.get("fix_requests") or [], 1):
         lines += [
             f"{number}. {request.get('claim', '')} (`{request.get('location', '')}`)",
@@ -781,18 +816,22 @@ def fix_requests_text(result: dict) -> str:
 
 
 def on_needs_fix(state: dict, job: dict, role: str, result: dict) -> None:
-    if role != "reviewer":
-        on_failed(state, job, role, {"summary": f"the {role} returned needs_fix, which only the reviewer may return"})
+    """Send the reviewer's or the documenter's findings to the developer; only a review counts as a review round."""
+    if role == "developer":
+        on_failed(state, job, role, {"summary": "the developer returned needs_fix, which only the reviewer and the documenter may return"})
         return
+    reviewed = role == "reviewer"
     if result.get("report"):
         keep_report(job, result["report"])
-    note_reviewed(job)
+    if reviewed:
+        note_reviewed(job)
     findings = trigger_path(job, "findings.md")
-    findings.write_text(fix_requests_text(result))
+    findings.write_text(fix_requests_text(role, result))
     step = (DEVELOPING, spoke_run("developer", "--findings", str(findings)))
     if not clean_after(job, role, step):
         return
-    job["rounds"]["review"] += 1
+    if reviewed:
+        job["rounds"]["review"] += 1
     advance(job, step)
 
 
@@ -826,21 +865,27 @@ def on_needs_decision(state: dict, job: dict, role: str, result: dict) -> None:
 
 
 def block_kind(result: dict) -> str:
+    """What blocks the spoke. Text that names Docker is a Docker block only while `docker info` fails: when it answers, the daemon is not the cause."""
     detail = f"{result.get('blocked_on', '')} {result.get('summary', '')}"
     if result.get("resume_at") or LIMIT_HIT.search(detail):
         return "usage_limit"
-    if "docker" in detail.lower():
+    if "docker" in detail.lower() and not docker_answers():
         return "docker"
     if NETWORK_WORDS.search(detail):
         return "network"
     return "other"
 
 
+def docker_retried(job: dict) -> bool:
+    """Whether the job used its one automatic resume after a Docker block; a record written by an older hub lacks the key."""
+    return job.get("docker_retried", False)
+
+
 def block_plan(job: dict, hold: dict) -> str:
     if hold["on"] == "usage_limit":
         return f"No spoke starts before {clock(hold['resume_at'])}; then it resumes."
-    if hold["on"] == "docker":
-        return "It resumes when `docker info` answers."
+    if hold["on"] == "docker" and not docker_retried(job):
+        return "It resumes once when `docker info` answers."
     if hold["on"] == "network" and not job["network_retried"]:
         return f"It retries once in {NETWORK_RETRY_SECONDS // 60} min."
     return f"`go {job['id']}` resumes it."
@@ -929,11 +974,11 @@ def docker_answers() -> bool:
 
 
 def block_cleared(state: dict, job: dict, hold: dict) -> bool:
-    """Whether the hub itself can confirm the block is gone: a limit reset, Docker answering, or the one network retry."""
+    """Whether the hub itself can confirm the block is gone: a limit reset, Docker answering for the one Docker resume, or the one network retry."""
     if hold["on"] == "usage_limit":
         return now() >= max(hold["resume_at"], state["limit_until"])
     if hold["on"] == "docker":
-        return docker_answers()
+        return not docker_retried(job) and docker_answers()
     if hold["on"] == "network":
         return not job["network_retried"] and now() >= hold["since"] + NETWORK_RETRY_SECONDS
     return False
@@ -954,6 +999,8 @@ def clear_block(state: dict, job: dict) -> None:
     job["hold"] = None
     if hold["on"] == "network":
         job["network_retried"] = True
+    if hold["on"] == "docker":
+        job["docker_retried"] = True
     job["next_run"] = resume_run(job, f"The block is cleared ({hold['detail']}). Continue from where you stopped, then return the result.")
     event(job["id"], f"block cleared ({hold['on']}); resuming the {job['session']['role']}")
 
@@ -1022,14 +1069,14 @@ def bullets(body: str) -> list:
     return [line.rstrip() for line in body.splitlines() if line.startswith("- ")]
 
 
-def branch_bullets(job: dict) -> list:
-    """The `- ` lines of the branch's commits, leaving out those authored before a requeue that closed the PR.
+def branch_bullets(job: dict, since: int) -> list:
+    """The `- ` lines of the branch's commits authored at or after `since`.
 
-    The author date survives the hub's rebases; the commit date does not.
+    The author date survives a rebase; the commit date does not.
     """
     log = git_out(job["repo_path"], "log", "--reverse", f"--format=%at %b{COMMIT_END}", f"origin/{job['base']}..HEAD")
     commits = (entry.strip().partition(" ") for entry in log.split(COMMIT_END) if entry.strip())
-    return [line for authored, _, body in commits if int(authored) >= replanned_at(job) for line in bullets(body)]
+    return [line for authored, _, body in commits if int(authored) >= since for line in bullets(body)]
 
 
 def pr_bullets(job: dict) -> list:
@@ -1069,9 +1116,12 @@ def open_pr(job: dict, body: Path) -> str:
 
 
 def publish(state: dict, job: dict) -> None:
-    """Push the reviewed branch, then open its PR or refresh the PR's body; the job then waits on GitHub."""
+    """Push the branch, then open its PR or refresh the PR's body; the job then waits on GitHub.
+
+    The PR body lists the bullets of the commits authored since a requeue last closed the job's PR.
+    """
     repo, base = job["repo_path"], job["base"]
-    step = (REVIEWING, publish_run())
+    step = (DOCUMENTING, publish_run())
     if dirty(repo):
         wait_on_you(job, f"uncommitted changes in {repo} before the push; commit or discard them", step)
         return
@@ -1083,7 +1133,7 @@ def publish(state: dict, job: dict) -> None:
     if error:
         wait_on_you(job, f"the push failed: {error}", step)
         return
-    body = write_body(job, branch_bullets(job), job.get("tldr"))
+    body = write_body(job, branch_bullets(job, replanned_at(job)), job.get("tldr"))
     if job["pr"] is None:
         error = open_pr(job, body)
         if error:
@@ -1101,7 +1151,10 @@ def publish(state: dict, job: dict) -> None:
 
 
 def start_next(state: dict, job: dict) -> None:
-    """Start the job's next step when nothing holds it; a queued job first claims its repo's checkout."""
+    """Start the job's next step when nothing holds it; a queued job first claims its repo's checkout.
+
+    A fresh documenter run with nothing to document becomes the push, decided here, on the job's branch as it is now.
+    """
     if state["paused"] or job["paused"] or job["hold"] or job["spoke"] or not checkout_free(state, job):
         return
     if job["state"] == QUEUED:
@@ -1120,16 +1173,21 @@ def start_next(state: dict, job: dict) -> None:
         job["hold"] = {"kind": "blocked", "on": "checkout", "detail": blocker, "since": now(), "resume_at": 0}
         event(job["id"], f"blocked: {blocker}. Fix it, then `go {job['id']}`", notice=True)
         return
+    if run["role"] == "documenter" and not run["resume"] and skips_documenter(job):
+        run = job["next_run"] = publish_run()
     if run["role"] == PUBLISH:
         publish(state, job)
     else:
         start_spoke(job, run)
 
 
-def note_once(job: dict, text: str) -> None:
-    """A notice about a PR that the hub retries every poll, shown again only when its text changes."""
-    if job["pr"]["note"] != text:
-        job["pr"]["note"] = text
+def note_once(job: dict, text: str, slot: str = "note") -> None:
+    """A notice about a PR that the hub retries every poll, shown again only when the text in its slot of the PR record changes.
+
+    Two notices that can hold in the same poll need a slot each; in one slot they would replace each other and repeat every poll.
+    """
+    if job["pr"][slot] != text:
+        job["pr"][slot] = text
         event(job["id"], text, notice=True)
 
 
@@ -1143,8 +1201,13 @@ def note_head(job: dict, head: str) -> None:
 
 
 def rebase(state: dict, job: dict) -> Optional[Feedback]:
-    """Rebase onto origin/<base> and push; a conflict becomes the developer's trigger. None means nothing more this poll."""
-    if not checkout_free(state, job):
+    """Rebase onto origin/<base> and push; a conflict becomes the developer's trigger. None means nothing more this poll.
+
+    While another job holds the checkout, the rebase waits, and what the PR waits on says so.
+    """
+    held = held_checkout(state, job)
+    if held:
+        job["pr"]["waiting_on"].insert(0, f"the hub's rebase {held}")
         return None
     repo, base, number = job["repo_path"], job["base"], job["pr"]["number"]
     blocker = prepare_checkout(job, fresh=True) or (f"uncommitted changes in {repo}" if dirty(repo) else "")
@@ -1347,11 +1410,54 @@ def answer_comments(job: dict) -> None:
         event(job["id"], f"{text}; answer on GitHub: {pr['url']}", notice=True)
 
 
-def commits_behind(job: dict, head: str) -> int:
-    """How many commits of origin/<base> the PR head lacks."""
+def read_migrations_path(slug: str) -> str:
+    """The migrations path repos.json gives the repo, matched by slug without regard to case; "" when the file or the repo's entry is missing.
+
+    Raises OSError or ValueError for a file that can't be read or parsed, or an entry of the wrong shape.
+    """
+    if not REPOS_PATH.exists():
+        return ""
+    repos = json.loads(REPOS_PATH.read_text())
+    if not isinstance(repos, dict):
+        raise ValueError("the file must hold one JSON object keyed by GitHub slug")
+    entry = next((entry for key, entry in repos.items() if key.lower() == slug.lower()), {})
+    path = entry.get("migrations", "") if isinstance(entry, dict) else None
+    if not isinstance(path, str):
+        raise ValueError(f'the entry of {slug} must be an object like {{"migrations": "db/versions"}}')
+    return path
+
+
+def migrations_path(job: dict) -> str:
+    """The repo's migrations path from repos.json; "" when the file or the repo's entry is missing.
+
+    A file the hub can't use also means no path for the poll, with one notice that names the file and the error. `merge` refuses on such a file.
+    """
+    try:
+        return read_migrations_path(job["slug"])
+    except (OSError, ValueError) as error:
+        note_once(job, f"{REPOS_PATH} can't be used, so PR #{job['pr']['number']} gets no migration check: {describe(error)}", "repos_note")
+        return ""
+
+
+def base_migrations(job: dict, head: str) -> int:
+    """How many commits of origin/<base> touch the repo's migrations path and are missing from the PR head; 0 for a repo without such a path."""
+    path = migrations_path(job)
+    if not path:
+        return 0
     repo, base = job["repo_path"], job["base"]
     git(repo, "fetch", "--quiet", "origin", base, job["branch"])
-    return int(git_out(repo, "rev-list", "--count", f"{head or job['pushed_sha']}..origin/{base}"))
+    return int(git_out(repo, "rev-list", "--count", f"{head or job['pushed_sha']}..origin/{base}", "--", path))
+
+
+def adds_migration(job: dict, head: str) -> bool:
+    """Whether the branch adds a file under the repo's migrations path; a rebase onto a new base migration then leaves two migration heads."""
+    path = migrations_path(job)
+    span = f"origin/{job['base']}...{head or job['pushed_sha']}"
+    return bool(path) and bool(git_out(job["repo_path"], "diff", "--name-only", "--diff-filter=A", span, "--", path))
+
+
+def migration_gap(job: dict, lacking: int) -> str:
+    return f"{plural(lacking, 'migration commit')} behind {job['base']}"
 
 
 def new_comments(job: dict) -> list:
@@ -1406,14 +1512,14 @@ def comments_feedback(job: dict, comments: list) -> Feedback:
 
 
 def request_developer(job: dict, feedback: Feedback) -> None:
-    """Send one PR problem to the developer."""
+    """Send one PR problem to the developer. A PR round starts here: the commits authored from now on are the round's."""
     pr = job["pr"]
     for list_name, key in feedback.marks:
         pr[list_name].append(key)
     pr["ready_sha"] = ""
-    pr["updated"] = False
     pr["waiting_on"] = []
     job["rounds"]["pr"] += 1
+    job["developing_since"] = int(now())
     advance(job, (DEVELOPING, spoke_run("developer", *feedback.args)))
     event(job["id"], f"PR #{pr['number']}: {feedback.label}; developer round {job['rounds']['pr']}", notice=True)
 
@@ -1428,7 +1534,7 @@ def build_gaps(checks: list) -> list:
 
 
 def ready_gaps(view: dict, threads: list) -> list:
-    """What keeps the PR from Ready, the branch update aside: the build and the reviewers' open threads."""
+    """What keeps the PR from Ready, the merge state and the base's migrations aside: the build and the reviewers' open threads."""
     gaps = build_gaps(view.get("statusCheckRollup") or [])
     if threads:
         gaps.append(f"{plural(len(threads), 'open review thread')}")
@@ -1442,13 +1548,22 @@ def approval_gap(view: dict) -> str:
     return "a reviewer requested changes" if decision == "CHANGES_REQUESTED" else "no approval yet"
 
 
-def waiting_on(job: dict, view: dict, gaps: list, behind: int) -> list:
-    """Everything the PR still waits on, for `status` and the board."""
+def rebase_report(view: dict) -> str:
+    """GitHub's report of a branch that is behind its base or in conflict with it, in words."""
+    return f"GitHub reports the branch {view['mergeStateStatus'].lower()}"
+
+
+def waiting_on(job: dict, view: dict, gaps: list, lacking: int) -> list:
+    """Everything the PR still waits on, for `status` and the board; `lacking` counts the base migration commits the head lacks."""
     waits = list(gaps)
+    if view.get("mergeStateStatus") == MERGE_STATE_UNKNOWN:
+        waits.append("GitHub has not computed the merge state yet")
     if view.get("mergeStateStatus") in REBASE_STATES:
-        waits.append(f"GitHub reports the branch {view['mergeStateStatus'].lower()}; the hub rebases it")
-    elif behind and not job["pr"]["updated"]:
-        waits.append(f"{plural(behind, 'commit')} behind {job['base']}; the hub rebases once the rest is settled")
+        waits.append(f"{rebase_report(view)}; the hub rebases it")
+    elif lacking and adds_migration(job, view["headRefOid"]):
+        waits.append(f"{migration_gap(job, lacking)}, and the branch adds a migration; the developer reorders the branch's migration once the rest is settled")
+    elif lacking:
+        waits.append(f"{migration_gap(job, lacking)}; the hub rebases once the rest is settled")
     return waits + list(filter(None, [approval_gap(view)]))
 
 
@@ -1471,30 +1586,58 @@ def set_pr_stage(job: dict, target: str, head: str, reason: str = "") -> None:
     elif previous == DONE:
         event(job["id"], f"PR #{pr['number']} is no longer ready to merge: {reason}", notice=True)
     else:
-        text = "its build is green, no review thread is open and its branch is updated; it waits for an approval"
+        text = "its build is green, no review thread is open, it has no conflict and it lacks no base migration; it waits for an approval"
         event(job["id"], f"ready: PR #{pr['number']} at {head[:12]}: {text}", notice=True)
 
 
-def update_branch(state: dict, job: dict) -> None:
-    """The last step before Ready: rebase the branch onto its base once; a conflict goes to the developer."""
-    before = job["pushed_sha"]
+def request_rebase_round(job: dict, head: str, feedback: Feedback) -> None:
+    """Send a conflict or a base migration to the developer, once per head.
+
+    A round that left the head as it was did not settle its trigger. The same trigger at that head
+    then parks the job, as `unfixed_ci` does for CI, so the same round never starts twice. The
+    PR record's `rebase_rounds` holds each round requested; `requeue` empties it.
+    """
+    trigger = feedback.args[0]
+    key = f"{head}:{trigger}"
+    if key in job["pr"]["rebase_rounds"]:
+        reason = f"{feedback.label}, still at {head[:12]} after a developer round with `{trigger}` that pushed no change; settle it on the branch and push"
+        wait_on_you(job, reason, (PR_OPEN, None))
+        return
+    request_developer(job, feedback._replace(marks=(("rebase_rounds", key),)))
+
+
+def bring_base_in(state: dict, job: dict, head: str, lacking: int) -> None:
+    """Rebase the branch onto its base and push; a conflict goes to the developer with `--conflict`.
+
+    A head that lacks a base migration while the branch adds a migration goes to the developer with
+    `--migrations` instead: a rebase would leave two migration heads.
+    """
+    if lacking and adds_migration(job, head):
+        label = f"{migration_gap(job, lacking)}, and the branch adds a migration"
+        request_rebase_round(job, head, Feedback(label, ("--migrations",), ()))
+        return
     conflict = rebase(state, job)
     if conflict:
-        request_developer(job, conflict)
-    elif job["pushed_sha"] != before:
-        job["pr"]["updated"] = True
+        request_rebase_round(job, head, conflict)
 
 
-def update_readiness(state: dict, job: dict, view: dict, gaps: list, behind: int) -> None:
-    """Ready: a green build, no open review thread and a branch updated once. Done: Ready and approved."""
-    pr, head = job["pr"], view["headRefOid"]
+def update_readiness(state: dict, job: dict, view: dict, gaps: list, lacking: int) -> None:
+    """Ready: a green build, no open review thread, no conflict and no base migration that the head lacks. Done: Ready and approved.
+
+    GitHub's report of a conflict starts a rebase earlier in the poll. While GitHub has not computed
+    the merge state, the PR can still have a conflict, and the next poll has the state. With nothing
+    else missing, the job then keeps its stage: no promotion, no demotion and no notice.
+    """
+    head = view["headRefOid"]
     if gaps:
         set_pr_stage(job, PR_OPEN, head, "; ".join(gaps))
         return
-    if not pr["updated"] and behind:
-        update_branch(state, job)
+    if lacking:
+        set_pr_stage(job, PR_OPEN, head, migration_gap(job, lacking))
+        bring_base_in(state, job, head, lacking)
         return
-    pr["updated"] = True
+    if view.get("mergeStateStatus") == MERGE_STATE_UNKNOWN:
+        return
     set_pr_stage(job, READY if approval_gap(view) else DONE, head, approval_gap(view))
 
 
@@ -1507,7 +1650,7 @@ def finish(state: dict, job: dict, text: str) -> None:
 
 
 def poll_pr(state: dict, job: dict) -> None:
-    """Act on the PR's GitHub state, one problem per poll: a rebase, a CI failure the developer left unchanged, a CI failure, then review comments; else readiness."""
+    """Act on the PR's GitHub state, one problem per poll: a branch GitHub reports behind or in conflict, a CI failure the developer left unchanged, a CI failure, then review comments; else readiness, which takes in the base's new migrations first."""
     if job["state"] not in ON_GITHUB or job["paused"]:
         return
     pr = pr_record(job)
@@ -1518,12 +1661,11 @@ def poll_pr(state: dict, job: dict) -> None:
     head = view["headRefOid"]
     note_head(job, head)
     gaps = ready_gaps(view, open_review_threads(job))
-    behind = commits_behind(job, head)
-    pr["waiting_on"] = waiting_on(job, view, gaps, behind)
+    lacking = base_migrations(job, head)
+    pr["waiting_on"] = waiting_on(job, view, gaps, lacking)
     if view.get("mergeStateStatus") in REBASE_STATES:
-        conflict = rebase(state, job)
-        if conflict:
-            request_developer(job, conflict)
+        set_pr_stage(job, PR_OPEN, head, rebase_report(view))
+        bring_base_in(state, job, head, lacking)
         return
     checks = view.get("statusCheckRollup") or []
     unfixed = unfixed_ci(job, head, checks)
@@ -1537,11 +1679,13 @@ def poll_pr(state: dict, job: dict) -> None:
     comments = new_comments(job)
     if not any(asks_for_work(item) for item in comments):
         pr["seen"] += [item["key"] for item in comments]
-        update_readiness(state, job, view, gaps, behind)
+        update_readiness(state, job, view, gaps, lacking)
     elif settled(comments):
         request_developer(job, comments_feedback(job, comments))
     else:
-        pr["waiting_on"].insert(0, f"{plural(len(comments), 'new comment')}; the developer gets them after {COMMENT_QUIET_SECONDS // 60} quiet min")
+        quiet_wait = f"{plural(len(comments), 'new comment')}; the developer gets them after {COMMENT_QUIET_SECONDS // 60} quiet min"
+        pr["waiting_on"].insert(0, quiet_wait)
+        set_pr_stage(job, PR_OPEN, head, quiet_wait)
 
 
 PHASES = (settle_spoke, clear_block, poll_pr, start_next)
@@ -1553,13 +1697,19 @@ def count_errors(job: dict, error: str) -> None:
         return
     job["errors"] += 1
     if job["errors"] == MAX_ERRORS:
-        event(job["id"], f"hub error {MAX_ERRORS} ticks in a row, still trying: {error}", notice=True)
+        event(job["id"], f"hub error {MAX_ERRORS} times in a row, still trying: {error}", notice=True)
 
 
 def tick(state: dict) -> None:
-    """One pass of the loop: the heartbeat, then each phase over each open job; a job's error stays with that job."""
+    """One pass of the loop: the heartbeat, then each phase over each open job; a job's error stays with that job.
+
+    A job's error count is the passes in a row that failed for it. Only the GitHub poll acts on a job
+    in `pr_open`, `ready` or `done`, so a tick without the poll leaves that job's count as it is unless
+    the tick failed for it: three failed polls in a row give the `hub error` notice.
+    """
     HEARTBEAT_PATH.write_text(f"{now():.0f}\n")
     github_due = not state["paused"] and now() - state["last_github_poll"] >= GITHUB_POLL_SECONDS
+    unpolled = set() if github_due else {job["id"] for job in ordered_jobs(state) if job["state"] in ON_GITHUB}
     errors = {}
     for phase in PHASES:
         if phase is poll_pr and not github_due:
@@ -1573,15 +1723,19 @@ def tick(state: dict) -> None:
     if github_due:
         state["last_github_poll"] = now()
     for job in ordered_jobs(state):
-        count_errors(job, errors.get(job["id"], ""))
+        error = errors.get(job["id"], "")
+        if error or job["id"] not in unpolled:
+            count_errors(job, error)
 
 
 def interrupt(job: dict, reason: str) -> None:
-    role = job["spoke"]["role"]
+    """Stop the job's spoke, record its run as interrupted with an unknown cost, and park the job for `go`."""
+    spoke = job["spoke"]
     stop_spoke(job)
     job["spoke"] = None
+    record_run(job, spoke, {"status": "interrupted", "summary": reason, **NO_USAGE})
     resume = resume_run(job, "The hub stopped during your previous run. Continue from where you stopped, then return the result.")
-    wait_on_you(job, f"the hub stopped ({reason}) during the {role} run", (job["state"], resume))
+    wait_on_you(job, f"the hub stopped ({reason}) during the {spoke['role']} run", (job["state"], resume))
 
 
 def shut_down(reason: str) -> None:
@@ -1731,7 +1885,7 @@ def new_job(job_id: str, match: re.Match, title: str, plan: Path, repo: str, slu
         "repo_path": repo, "slug": slug, "base": base, "branch": branch, "state": QUEUED, "created": now(),
         "paused": False, "rounds": {"review": 0, "pr": 0}, "seq": 0, "cost_usd": 0.0, "next_run": None,
         "spoke": None, "session": None, "hold": None, "waiting": None, "pr": None, "pushed_sha": "",
-        "network_retried": False, "errors": 0, "replanned_at": 0,
+        "network_retried": False, "docker_retried": False, "errors": 0, "replanned_at": 0,
     }
 
 
@@ -1881,15 +2035,23 @@ def close_pr(job: dict, reason: str) -> None:
 
 
 def requeue(state: dict, job: dict, reason: str = "") -> None:
-    """Start the job over with a fresh developer run; with a reason, first close its PR with it, so the next round is reviewed and opens a new PR."""
+    """Start the job over with a fresh developer run; with a reason, first close its PR with it, so the next round is reviewed and opens a new PR.
+
+    A PR that stays forgets the `--conflict` and `--migrations` rounds the hub requested: a round the requeue cut short did not leave the head unchanged.
+    """
     if job["state"] == MERGED:
         raise HubError(f"{job['id']} is finished: its PR was merged or closed")
     if job["spoke"]:
         raise HubError(f"the {job['spoke']['role']} of {job['id']} is still running; `pause {job['id']}` and requeue once it ends")
     if reason:
         close_pr(job, reason)
+    if job["pr"]:
+        job["pr"]["rebase_rounds"] = []
     release_checkout(state, job)
-    job.update(state=QUEUED, next_run=None, hold=None, waiting=None, paused=False, rounds={"review": 0, "pr": 0}, network_retried=False, reviewed_sha="")
+    job.update(
+        state=QUEUED, next_run=None, hold=None, waiting=None, paused=False, rounds={"review": 0, "pr": 0},
+        network_retried=False, docker_retried=False, reviewed_sha="", developing_since=0,
+    )
     event(job["id"], "requeued: it starts again with a fresh developer run", notice=True)
 
 
@@ -1917,11 +2079,34 @@ def delete_branch(state: dict, job: dict) -> None:
         event(job["id"], f"kept the local branch {branch}: {last_line(deleted.stderr)}")
 
 
+def merge_blocker(job: dict) -> str:
+    """What keeps `merge` from running, for the repo's migrations; "" when nothing does.
+
+    Either the hub can't use repos.json, so it can't check, or the head that was ready lacks a base migration.
+    """
+    pr = job["pr"]
+    try:
+        read_migrations_path(job["slug"])
+    except (OSError, ValueError) as error:
+        return f"{REPOS_PATH} can't be used, so the hub can't check PR #{pr['number']} for a base migration it lacks: {describe(error)}; fix the file, then `merge {job['id']}` again"
+    lacking = base_migrations(job, pr["ready_sha"])
+    if lacking:
+        return f"PR #{pr['number']} is {migration_gap(job, lacking)}; the next poll takes the base migration in, and `merge {job['id']}` works once the PR is ready to merge again"
+    return ""
+
+
 def merge(state: dict, job: dict) -> None:
-    """Squash-merge the PR at the head that was ready and approved; never --admin or --auto."""
+    """Squash-merge the PR at the head that was ready and approved; never --admin or --auto.
+
+    The base can gain a migration after the last poll, so the head is checked against the base once more.
+    A merge never runs unchecked: a repos.json the hub can't use refuses it.
+    """
     if job["state"] != DONE:
         raise HubError(f"{job['id']} is {job['state']}, not {DONE}; `merge` needs a ready and approved PR")
-    pr = job["pr"]
+    pr = pr_record(job)
+    blocker = merge_blocker(job)
+    if blocker:
+        raise HubError(blocker)
     body = write_body(job, pr_bullets(job))
     merged = gh(
         "pr", "merge", str(pr["number"]), "--repo", job["slug"], "--squash", "--subject", job["title"],
@@ -1967,9 +2152,16 @@ def question_lines(hold: dict) -> list:
     return lines
 
 
-def job_details(job: dict) -> list:
+def checkout_wait(state: dict, job: dict) -> str:
+    """Why a queued job, or a job with a pending run, does not start: another job holds its repo's checkout. Else ""."""
+    waits_to_start = job["state"] == QUEUED or job["next_run"]
+    return held_checkout(state, job) if waits_to_start else ""
+
+
+def job_details(state: dict, job: dict) -> list:
     hold, waiting = job["hold"], job["waiting"]
-    details = []
+    checkout = checkout_wait(state, job)
+    details = [checkout] if checkout else []
     if hold and hold["kind"] == "decision":
         details += question_lines(hold)
         details.append(f"answer with `decide {job['id']} <answer>`")
@@ -1984,7 +2176,7 @@ def job_details(job: dict) -> list:
     return details
 
 
-def job_lines(job: dict) -> list:
+def job_lines(state: dict, job: dict) -> list:
     parts = [job["id"], job["state"]]
     if job["spoke"]:
         parts.append(f"{job['spoke']['role']} running {minutes(now() - job['spoke']['started'])}")
@@ -1994,7 +2186,7 @@ def job_lines(job: dict) -> list:
         parts.append("paused")
     parts.append(f"rounds: review {job['rounds']['review']}, PR {job['rounds']['pr']}")
     parts.append(f"${job['cost_usd']:.2f}")
-    return ["  ".join(parts) + f"  {job['title']}"] + [f"    {detail}" for detail in job_details(job)]
+    return ["  ".join(parts) + f"  {job['title']}"] + [f"    {detail}" for detail in job_details(state, job)]
 
 
 def status_text(state: dict) -> str:
@@ -2004,7 +2196,7 @@ def status_text(state: dict) -> str:
     if now() < state["limit_until"]:
         lines.append(f"usage limit: no spoke starts before {clock(state['limit_until'])}")
     jobs = ordered_jobs(state)
-    lines += [line for job in jobs for line in job_lines(job)]
+    lines += [line for job in jobs for line in job_lines(state, job)]
     merged = sum(1 for job in state["jobs"].values() if job["state"] == MERGED)
     lines.append(f"{len(jobs)} open, {merged} merged or closed")
     return "\n".join(lines)

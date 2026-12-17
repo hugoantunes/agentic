@@ -1,7 +1,7 @@
 ---
 name: tdd-ticket
 description: Work one ticket end to end, test-first. Loads the ticket from the project's tracker or planning file, turns its acceptance criteria into a test list, stops for review, then runs red-green-refactor one test at a time with the project's own test command, and closes by walking the criteria and drafting decision and progress notes. With --plan it runs headless from an approved plan file instead, for an orchestrator: no ticket, no review stop, the plan's tests as written, commits, and questions returned as needs_decision. Use when the user asks to start, implement or continue a ticket test-first, e.g. "/tdd-ticket ABC-42" or "let's do T-07".
-argument-hint: "<ticket key or id> | --plan <plan file> [--findings <file> | --ci-log <file> | --comments <file> | --conflict]"
+argument-hint: "<ticket key or id> | --plan <plan file> [--findings <file> | --ci-log <file> | --comments <file> | --conflict | --migrations]"
 ---
 
 # TDD ticket
@@ -111,10 +111,12 @@ while it runs: the run's last message is its result, and every question goes the
   `title`, `repo`, `base` and `status`. Its body has `## Tests`, `## Decisions` and
   `## Out of scope`, and the sections that describe the change.
 - At most one trigger. None means the first run.
-  - `--findings <file>`: findings from the reviewer.
+  - `--findings <file>`: findings from the reviewer, or from the documenter after a decision
+    that changes the code.
   - `--ci-log <file>`: the log of a CI job that failed on the pushed branch.
   - `--comments <file>`: review comments on the pull request.
   - `--conflict`: the branch no longer rebases cleanly onto `origin/<base>`.
+  - `--migrations`: `origin/<base>` has a new migration, and the branch adds a migration too.
 
 ### Rules
 
@@ -134,7 +136,7 @@ while it runs: the run's last message is its result, and every question goes the
   starts on a tree with uncommitted changes.
 - **Commit; never push.** Stage only the files this run changed, by path, never `git add -A` or
   `git add .`. Never push, amend, reset, force or switch branches, and rebase only for
-  `--conflict`. The hub pushes.
+  `--conflict` and `--migrations`. The hub pushes.
 
 ### Phase overrides
 
@@ -201,6 +203,12 @@ while it runs: the run's last message is its result, and every question goes the
   conflict so both sides keep their behavior, run the tests of the conflicted files, then
   `git rebase --continue`. If a conflict needs a choice between the two sides, run
   `git rebase --abort` and ask, naming the files and both sides.
+- **`--migrations`:** run `git fetch origin <base>`, then `git rebase origin/<base>`. Resolve a
+  conflict as `--conflict` does. Then make the branch's migration follow the base's newest
+  migration, with the project's own migration tool and rules, so one migration head is left.
+  Run the project's migration checks, then commit the change. If the two migrations can't both
+  hold, such as two changes to one column, run `git rebase --abort` if the rebase still runs,
+  and ask, naming both migrations.
 
 ### Commit
 

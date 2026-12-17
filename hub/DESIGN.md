@@ -28,8 +28,8 @@ flowchart TB
 
     subgraph SP["Spokes (claude -p, one run per step)"]
         dev["Developer<br/>Sonnet xhigh + Opus advisor<br/>/tdd-ticket from-plan"]
-        doc["Documenter<br/>Sonnet high + Opus advisor"]
         rev["Reviewer<br/>Opus xhigh<br/>/local-review --branch, headless"]
+        doc["Documenter<br/>Sonnet high + Opus advisor"]
     end
 
     gh["GitHub<br/>PR · CI · merge"]
@@ -41,8 +41,8 @@ flowchart TB
     ctl -- "starts, sends commands" --> hub
     hub -- "events.log" --> ctl
     hub <-->|"run, then result"| dev
-    hub <-->|"run, then result"| doc
     hub <-->|"run, then result"| rev
+    hub <-->|"run, then result"| doc
     hub -- "push · open PR · rerun CI · rebase · merge" --> gh
     gh -- "polled every 1–2 min" --> hub
     ctl -- "/review-watch" --> rw
@@ -63,9 +63,9 @@ flowchart TB
 |---|---|---|---|
 | Planner | interactive session; reads code at `origin/master` | Opus, xhigh | ticket or the user's description → plan file with `## Tests`, `## Decisions`, `## Out of scope` |
 | Hub | Python script, started in the background of the control session | none | queue and GitHub state → spoke runs, `state.json`, `events.log`, `heartbeat` |
-| Developer | `/tdd-ticket` in from-plan mode | Sonnet xhigh + Opus advisor | plan, plus findings, CI log or comments → commits that implement `## Tests` as written |
-| Documenter | `claude -p` with its own prompt | Sonnet high + Opus advisor | plan and diff → ADR or docs commit, or no change |
+| Developer | `/tdd-ticket` in from-plan mode | Sonnet xhigh + Opus advisor | plan, plus findings, CI log, comments, a conflict or a base migration → commits that implement `## Tests` as written |
 | Reviewer | `/local-review --branch` in headless mode | Opus, xhigh | plan and diff → fixes applied, checks and tests run, each planned test confirmed |
+| Documenter | `claude -p` with its own prompt | Sonnet high + Opus advisor | plan and diff → ADR or docs commit, or no change; the PR's TL;DR |
 
 Each spoke runs with `--permission-mode auto --permission-prompts none --output-format json --json-schema <schema> --max-budget-usd <cap> --effort <level> --model <model>`. The hub sets the advisor per spoke with `--settings '{"advisorModel":"opus"}'`. The hub enforces a timeout per spoke.
 
@@ -73,7 +73,7 @@ Advisor in `-p`, tested 2026-12-11: `claude -p --model sonnet --settings '{"advi
 
 ## Spoke contract
 
-- **In:** job id, plan path, repo path, and the trigger (first run, reviewer findings, CI log or review comments).
+- **In:** job id, plan path, repo path, and the trigger (first run, findings, CI log, review comments, a conflict or a base migration).
 - **Out:** JSON that matches the schema: `{status, summary, session_id, …}`.
 - **Headless rule:** a spoke must never call AskUserQuestion. A spoke returns every question as `needs_decision`.
 
@@ -82,13 +82,15 @@ Spoke invocations (built 2026-12-11). The hub runs each one with the spoke's rep
 | Spoke | Prompt | Schema |
 |---|---|---|
 | Developer, first run | `/tdd-ticket --plan <plan>` | `~/.claude/hub/schemas/developer.json` |
-| Developer, after the reviewer | `/tdd-ticket --plan <plan> --findings <file>` | same |
-| Developer, PR stage | `/tdd-ticket --plan <plan>` with `--ci-log <file>`, `--comments <file>` or `--conflict` | same |
+| Developer, after a reviewer or documenter `needs_fix` | `/tdd-ticket --plan <plan> --findings <file>` | same |
+| Developer, PR stage | `/tdd-ticket --plan <plan>` with `--ci-log <file>`, `--comments <file>`, `--conflict` or `--migrations` | same |
 | Reviewer, first run | `/local-review --branch --headless --plan <plan>` | `~/.claude/hub/schemas/reviewer.json` |
 | Reviewer, later runs | `/local-review auto --since <reviewed sha> --headless --plan <plan>` | same |
+| Documenter | `prompts/documenter.md`, with the job's values filled in | `~/.claude/hub/schemas/documenter.json` |
 
 - The schema files hold the `--json-schema` value. The envelope's `structured_output` holds the result. `session_id` comes from the envelope, not from the model.
 - The developer returns `done | needs_decision | blocked | failed`. The reviewer adds `needs_fix`, with `fix_requests` for the developer's `--findings` file.
+- The documenter can return `needs_fix` too, with `fix_requests` in the reviewer's shape, only after a decision that changes the code (changed 2026-12-17).
 - A spoke commits only when it ends with `done` or `needs_fix`. On `needs_decision` or `blocked` it leaves its work uncommitted, because the hub resumes the same session on the same tree.
 - The reviewer commits its own fixes in headless mode. It never pushes.
 - The reviewer settles everything else first and returns `needs_decision` before it runs gates and tests, so the full suite runs once, after the answers.
@@ -98,9 +100,9 @@ Spoke invocations (built 2026-12-11). The hub runs each one with the spoke's rep
 | Status | Meaning | Hub action |
 |---|---|---|
 | `done` | the step is finished | run the next step |
-| `needs_fix` | the reviewer found work for the developer | run the developer, then the documenter and the reviewer again |
+| `needs_fix` | the reviewer, or the documenter after a decision, found work for the developer | run the developer with `--findings`, then the steps that follow a developer run |
 | `needs_decision` | a question only the user can answer | show the question; after `decide <id> <answer>`, write the answer under `## Decisions` in the plan and resume the same spoke with `claude -p --resume <session_id>` |
-| `blocked` | a condition outside the work stops the spoke | resume the same spoke when the hub can confirm the condition cleared (usage-limit reset, Docker free, one network retry); otherwise wait for `go <id>` |
+| `blocked` | a condition outside the work stops the spoke | resume the same spoke when the hub can confirm the condition cleared (usage-limit reset, one Docker resume, one network retry); otherwise wait for `go <id>` |
 | `failed` | crash, no valid result, budget cap or timeout | `waiting_on_you` |
 
 ## Lifecycle
@@ -109,13 +111,17 @@ Spoke invocations (built 2026-12-11). The hub runs each one with the spoke's rep
 stateDiagram-v2
     [*] --> queued: /handoff
     queued --> developing
-    developing --> documenting: done
-    documenting --> reviewing: done
+    developing --> reviewing: done, before the PR opens
     reviewing --> developing: needs_fix
-    reviewing --> pr_open: done, hub pushes
-    pr_open --> developing: CI failure, review comment or conflict
-    pr_open --> ready: build green, review threads resolved, branch updated
+    reviewing --> documenting: done
+    developing --> documenting: done, in a PR round
+    documenting --> developing: needs_fix
+    documenting --> pr_open: done or skipped, hub pushes
+    pr_open --> developing: CI failure, review comment, conflict or base migration
+    pr_open --> ready: build green, review threads resolved, no conflict, no base migration missing
     ready --> done: approved
+    ready --> pr_open: a gap returns or new comments wait
+    done --> pr_open: a gap returns or new comments wait
     done --> merged: user types merge id
     merged --> [*]
 
@@ -129,10 +135,13 @@ stateDiagram-v2
     waiting_on_you --> queued: requeue id
 ```
 
-Stage meanings on GitHub (changed 2026-12-11):
-- `ready`: the hub's part is finished. The build is green, no review thread a reviewer started (cubic or a person other than me) is open, and the branch was updated onto its base.
+Stage meanings on GitHub (changed 2026-12-11 and 2026-12-17):
+- `ready`: the hub's part is finished. The build is green, and no review thread a reviewer started (cubic or a person other than me) is open. The PR has no conflict, and its head lacks no base migration (see Rebase, changed 2026-12-17).
 - `done`: `ready` and approved. The PR is ready to merge; `merge <id>` works only here.
 - `merged`: the PR was merged or closed. The job leaves the open list.
+- A job leaves `ready` or `done` for `pr_open` when a gap returns, when GitHub reports `BEHIND` or `DIRTY`, or while new comments wait (see Quiet window, changed 2026-12-17).
+
+The documenting stage also holds the push. In a PR round whose commits carry no `- ` bullet, the documenter is skipped and the job passes through `documenting` to the push.
 
 A spoke that returns `needs_decision` or `blocked` keeps its state. The hub resumes the same spoke after `decide`, `go` or an automatic clear.
 
@@ -149,12 +158,18 @@ A spoke that returns `needs_decision` or `blocked` keeps its state. The hub resu
 | Hub detects | First action, no model | Then |
 |---|---|---|
 | CI failed | `gh run rerun --failed` once | still failing → developer with the failing log |
-| branch behind master | `git rebase origin/master`, then `git push --force-with-lease` | conflict → developer |
-| new review comment | none | developer; it replies to what it fixed or answered, and asks when unsure |
+| the same CI run failed at a head the developer round left unchanged | `gh run rerun --failed` once more | still failing → `waiting_on_you` |
+| GitHub reports the branch `BEHIND` or `DIRTY` | job back to `pr_open` if it was `ready` or `done`; `git rebase origin/master`, then `git push --force-with-lease` | conflict → developer with `--conflict` |
+| the same, the head lacks a base migration and the branch adds a migration | none | developer with `--migrations` |
+| the same conflict or base migration at a head the developer round left unchanged | none | `waiting_on_you` |
+| new review comment, younger than 5 minutes | job back to `pr_open` if it was `ready` or `done` | wait for 5 quiet minutes |
+| new review comment, after 5 quiet minutes | none | developer; it replies to what it fixed or answered, and asks when unsure |
 | developer answered a review comment | after the push, post the reply: on a thread, then resolve it; else as a PR comment that links to it | a thread with no reply stays open, with a notice |
-| build green and no open review thread | if the branch is behind its base, rebase and push once | wait for the build again |
-| the above, and the branch updated | event `ready: PR #n at <sha>`; job `ready` | wait for an approval |
+| build green, no open review thread, and a base migration the head lacks | if the branch adds no migration, rebase and push | wait for the build again; conflict → developer with `--conflict` |
+| the same, and the branch adds a migration too | none | developer with `--migrations` |
+| build green, no open review thread, merge state computed, no conflict and no base migration missing | event `ready: PR #n at <sha>`; job `ready` | wait for an approval |
 | `ready` and approved | event `ready to merge: PR #n at <sha>`; job `done` | wait for the user |
+| user types `merge <id>` and the head lacks a base migration | refuse the merge | the next poll takes the base migration in |
 | user types `merge <id>` | `gh pr merge <n> --squash --subject <title> --body-file <bullets> --match-head-commit <sha>` | delete the branch; job `merged` |
 
 Never use `gh pr merge --admin` or `--auto`. A merge runs only on the user's typed `merge <id>`.
@@ -188,6 +203,7 @@ status: approved
 - A new decision gets a new ADR: `adr new <title>` (`.adr-dir` points to `docs/adr`).
 - A replaced decision gets `adr new -s <number> <title>`. Never change the decision of an Accepted ADR.
 - If a change contradicts an Accepted ADR with no superseding decision, return `needs_decision`.
+- If the user's answer says the code must change, return `needs_fix` with `fix_requests` and change no docs (changed 2026-12-17).
 - Fix a factual error in place and note it under `## Links`.
 - If a command, rule or layout changed, update the matching `CLAUDE.md`, README or CONTRIBUTING.
 - "No docs needed" is a valid result: `{status: done, files: []}` and no commit.
@@ -198,10 +214,10 @@ status: approved
 ## Monitoring (code, not an agent)
 
 - Spoke hangs or crashes: the hub's timeout and exit classification set `failed`.
-- Spoke hangs after its result (added 2026-12-15): `claude -p` prints the result only as it exits, and on 2026-12-15 a reviewer on Claude Code 2.1.347 stayed alive 35 minutes after it returned its result. While a spoke runs, the hub reads its session transcript. If the transcript holds this run's structured result, its turn ended and the process is still alive `EXIT_GRACE_SECONDS` (120) later, the hub stops the process and takes that result. The run records no cost; the next resume of the session counts it.
+- Spoke hangs after its result (added 2026-12-15): `claude -p` prints the result only as it exits, and on 2026-12-15 a reviewer on Claude Code 2.1.347 stayed alive 35 minutes after it returned its result. While a spoke runs, the hub reads its session transcript. If the transcript holds this run's structured result, its turn ended and the process is still alive `EXIT_GRACE_SECONDS` (120) later, the hub stops the process and takes that result. The run records an unknown cost (`null`, changed 2026-12-17); the next resume of the session counts it.
 - Hub or `poll.py` exits: Claude Code wakes the control session.
 - Hub alive but stuck: the hub writes `heartbeat` on every poll. The control session's watcher (`tail -f events.log`, re-armed every 30 minutes) also checks the heartbeat age and reports `hub silent for 10 min` when it is stale.
-- `status` shows: hub and `poll.py` alive or dead, the last heartbeat, and each job with its state, current spoke and run time.
+- `status` shows: hub and `poll.py` alive or dead, the last heartbeat, and each job with its state, current spoke and run time. It names the job that holds the checkout another job waits for (added 2026-12-17).
 
 ## Limits
 
@@ -227,9 +243,11 @@ Files:
 - `~/.claude/hub/test_hub.py`: end-to-end tests with a fake `claude`, a fake `gh`, and a real git repo with a bare origin. Run `/usr/bin/python3 -I ~/.claude/hub/test_hub.py`.
 - `~/.claude/commands/handoff.md`: `/handoff [KEY]` proposes the title, then runs `hub.py enqueue`, which writes the plan header and queues the job.
 - `~/.claude/commands/hub.md`: `/hub` starts `hub.py run` in the background and a Monitor on `hub.py watch`. `/hub <command>` runs one control command.
+- `~/.claude/hub/plan_check.py`: the hook on `ExitPlanMode` that refuses a plan without the required sections (see Plan check hook).
+- `~/.claude/hub/repos.json`: optional; the migrations path of each repo, by GitHub slug (see Rebase, changed 2026-12-17).
 - State under `~/.claude/hub/`: `state.json`, `events.log`, `heartbeat`, `hub.pid`, `watch.offset` and `runs/<job>/`.
 
-For each spoke run, `runs/<job>/` keeps the prompt, the JSON envelope, stderr and the trigger file. `runs.jsonl` holds each run's cost, advisor calls and `modelUsage`.
+For each spoke run, `runs/<job>/` keeps the prompt, the JSON envelope, stderr and the trigger file. `runs.jsonl` holds each run's cost, advisor calls and `modelUsage`. `runs/<job>/plan.md` is the copy of the plan body the job last started from.
 
 Decisions the design left open:
 
@@ -238,23 +256,33 @@ Decisions the design left open:
 | Spoke limits | Developer $20 and 120 min; documenter $5 and 30 min; reviewer $15 and 90 min. Change them in `ROLES` in `hub.py`. |
 | Documenter | The prompt is `prompts/documenter.md`; the schema is `schemas/documenter.json`. If either file is missing, the hub skips documenting with a notice. The prompt can use `{plan}`, `{repo}`, `{branch}`, `{base}`, `{title}` and `{id}`. |
 | Cost and advisor metering | On `--resume`, the envelope's `total_cost_usd` and `modelUsage` are session totals, so the hub keeps each session's totals and records each run's difference. The envelope's `usage.iterations` covers only the last turn, so the hub counts advisor calls in the session transcript under `~/.claude/projects/*/<session_id>.jsonl` (`server_tool_use` named `advisor`). |
-| One trigger per developer run | tdd-ticket takes one trigger. In the PR stage the order is conflict, then CI, then comments. The rest waits for the next poll. |
-| Rebase | Only when GitHub reports `mergeStateStatus` `BEHIND` or `DIRTY`. The repo does not require up-to-date branches, so a new master commit alone starts no rebase. |
+| One trigger per developer run | tdd-ticket takes one trigger. In the PR stage the order is conflict, then CI, then comments, then a base migration (added 2026-12-17). When GitHub reports `BEHIND` or `DIRTY`, a `--migrations` round takes the place of the conflict step. The rest waits for the next poll. |
+| Rebase | Only when GitHub reports `mergeStateStatus` `BEHIND` or `DIRTY`. The repo does not require up-to-date branches, so a new master commit alone starts no rebase. (See also Rebase, changed 2026-12-17.) |
 | Push | Every push uses `--force-with-lease=<branch>:<sha the hub last saw on origin>`. Before a fresh developer run on a PR branch, the hub fast-forwards onto commits others pushed. If origin still holds the hub's last push, a local rewrite of it, such as a conflict round's rebase, is not a divergence: the next push replaces it under the lease. |
 | CI rerun | Once per failed run per head sha. A failure counts as repeated only when it completed after the rerun. |
+| Second CI rerun, documented 2026-12-17 | A developer round for a CI failure can push no change. The same run then still fails at the same head, and the hub sends it to no further developer round (`unfixed_ci`). The hub reruns the run's failed jobs once more and notes the time in `pr["retried"]`. If the run fails again after that rerun, the job goes to `waiting_on_you`. The reason names the run, its failed checks and the head. `go <id>` returns the job to `pr_open`. Before `go <id>`, fix the failure or rerun it on GitHub: otherwise the next poll parks the job again. |
 | Review comments | Conversation comments, review bodies and inline comments go to the developer when they come from people other than the user, or from a review bot in `REVIEW_BOTS` (cubic). Other bots do not. A bot's comment is marked `(a bot: check its claim)`, and the developer checks it against the code before it fixes anything. The hub waits until no new comment came for 5 minutes. (Changed 2026-12-11: on ABC-551 cubic's comments were the only ones, and nothing acted on them.) |
 | Approving reviews | The body of an `APPROVED` review never goes to the developer, so "LGTM" starts no run. |
 | Review comments, changed 2026-12-15 | The user decided on 2026-12-15 that a person's comment gets the same care as a review bot's. The hub holds the developer's reply to each review comment it sent, from a bot or a person. After the push it posts each reply under the user's GitHub account. A reply on a thread goes on the thread and resolves it, even a thread resolved before the push. A reply to a conversation comment or a review body goes out as a PR comment that starts `Re: <its URL>`. A thread left without a reply stays open with a `still open` notice. An open thread that a reviewer started keeps the job out of `ready`; a thread I started does not. A reply to a review bot's summary is dropped. A reply that names a comment the hub did not send is a draft for the user. A held review-bot reply stored by an older hub (`bot_comments`) carries over. |
-| Branch update | Once, as the last step before `ready`: when the build is green and no review thread is open, the hub rebases a branch that is behind its base and waits for the build again. After that it rebases only when GitHub reports `BEHIND` or `DIRTY`. A developer round resets this. |
-| Waiting on | Every poll stores what the PR waits on in `pr.waiting_on`: failed or running checks, open review threads, commits behind, the approval. `status` and the board show it. |
-| PR-stage feedback, changed 2026-12-15 | Runs developer, documenter, push. The reviewer runs only before the PR opens: on GitHub, cubic and the PR's reviewers review each push. The user decided this on 2026-12-15, because PR-stage reviews took 5 to 15 minutes and about $4 a round. |
-| Blocks | A usage limit in the envelope holds every spoke start until the reset, then resumes. A `blocked_on` that names Docker resumes when `docker info` answers. Network words get one retry after 2 minutes. Anything else waits for `go`. |
+| Branch update | Once, as the last step before `ready`: when the build is green and no review thread is open, the hub rebases a branch that is behind its base and waits for the build again. After that it rebases only when GitHub reports `BEHIND` or `DIRTY`. A developer round resets this. (Replaced 2026-12-17: see the next row.) |
+| Rebase, changed 2026-12-17 | The hub no longer rebases once before `ready` because the head is behind its base. It still rebases when GitHub reports `BEHIND` or `DIRTY`. GitHub reports `BEHIND` only when the repo requires up-to-date branches. The hub also acts on a base migration: a commit of `origin/<base>` that touches the repo's migrations path and that the PR head lacks. `repos.json` under `HUB_HOME` names each repo's migrations path by GitHub slug: `{"acme/widgets": {"migrations": "db/versions"}}`. The hub matches the slug without regard to case. A missing file or a missing slug means the repo has no migrations path, and the hub checks nothing. A file the hub can't read or parse, or an entry of the wrong shape, also means no migrations path. One notice then names the file and the error; the hub repeats it only when its text changes. The notice has its own slot in the PR record (`repos_note`), so a rebase notice does not make it repeat. Unless GitHub reports `BEHIND` or `DIRTY`, the hub acts on a base migration only when the build is green and no review thread is open. If the branch adds no file under the migrations path, the hub rebases and pushes. A conflict goes to the developer with `--conflict`. If the branch adds a file under the migrations path too, a rebase leaves two migration heads. The job then goes to the developer with `--migrations`. The developer rebases, makes the branch's migration follow the base's newest one and runs the project's migration checks. Two migrations that can't both hold are a question. On `BEHIND` or `DIRTY` a `ready` or `done` job first goes back to `pr_open`; the notice names GitHub's report. The hub then makes the same choice, at once. If the head lacks a base migration and the branch adds one, the developer gets `--migrations`, not the hub's rebase. A `--conflict` or `--migrations` round can push no change. If the same trigger then holds at the same head, the job goes to `waiting_on_you`; the reason names the trigger and the head. `go <id>` returns the job to `pr_open`. Before `go <id>`, settle the trigger on the branch and push: otherwise the next poll parks the job again. The PR record's `rebase_rounds` holds the rounds the hub requested. `requeue <id>` empties it, so the hub can request the same round again after a round the requeue cut short. `merge <id>` first counts the base migrations that the head that was ready lacks. If the count is not 0, `merge` refuses, and the next poll takes the base migration in. If the hub can't use `repos.json`, `merge` refuses too; its message names the file and the error. `ready` now means: a green build, no open review thread, no conflict and no base migration that the head lacks. GitHub reports the merge state `UNKNOWN` while it recomputes the state, such as after a base commit. The PR can then still have a conflict. With nothing else missing, the job keeps its stage: no promotion from `pr_open`, no demotion from `ready` or `done`, and no notice. `pr.waiting_on` shows the missing merge state. GitHub computes the merge state when asked, so the next poll has it. `pr["updated"]` is gone; a `state.json` that still holds the key loads. (Each of 7 jobs paid a second build of 10 to 11 minutes for the final rebase. 4 of 100 base commits in 30 days touched migrations.) |
+| Waiting on | Every poll stores what the PR waits on in `pr.waiting_on`: failed or running checks, open review threads, base migrations the head lacks, new comments inside the quiet window, the approval. `status` and the board show it. (Changed 2026-12-17: it lists base migrations the head lacks in place of commits behind. It also lists a merge state GitHub has not computed, and a hub rebase that waits for the checkout.) |
+| Quiet window, changed 2026-12-17 | While new comments that ask for work are younger than 5 minutes, the job goes back to `pr_open`. The notice names the comments. `merge <id>` is refused until the job is `done` again. Before, the job kept `ready` or `done`, and only `pr.waiting_on` named the comments. (ABC-596, 2026-12-17, showed `ready` with new comments waiting.) |
+| PR-stage feedback, changed 2026-12-15 | Runs developer, documenter, push. The reviewer runs only before the PR opens: on GitHub, cubic and the PR's reviewers review each push. The user decided this on 2026-12-15, because PR-stage reviews took 5 to 15 minutes and about $4 a round. (Changed 2026-12-17: the documenter runs only for a round with a bullet; see the next row.) |
+| Documenter placement, changed 2026-12-17 | Before the PR opens, the order is developer, reviewer, documenter, push. Before, the documenter ran ahead of the reviewer, so the TL;DR missed the reviewer's fixes. A reviewer `needs_fix` goes to the developer and back to the reviewer. The documenter runs once, after the reviewer returns `done`. After the PR opens, a round runs the developer, then the documenter only when the round's commits carry a `- ` bullet, then the push. The developer writes one `- ` bullet per behavior change, so a round without a bullet changed no behavior. The round's commits are those on `origin/<base>..HEAD` authored since the hub sent the round's PR problem to the developer (`developing_since`). `requeue <id>` sets `developing_since` to 0, so the whole branch's commits count after it. The author date survives a rebase, so the commits a conflict round rewrites do not count. The hub decides the skip when the documenter run is about to start, on the job's branch as it is then. So the commits of a resumed developer session count, and so does a commit I add before `go <id>`. With no bullet or no commit, the hub logs `documenter skipped` once and pushes in the same tick. A documenter run that the hub will skip still waits for a usage limit before the push. The limit check comes before the hub prepares the checkout, and the hub decides the skip after that. The documenter can return `needs_fix`, only after a decision: the user's answer says the code must change. It returns `fix_requests` in the reviewer's shape. The hub writes the findings file and runs the developer with `--findings`; the order above then applies again. That developer run starts no new PR round, so `developing_since` stays, and the documenter runs again after the fix. A documenter `needs_fix` does not set `reviewed_sha` and does not count in `rounds.review` or `rounds.pr`. A developer `needs_fix` is still refused. The push now waits in `documenting`; before, it waited in `reviewing`. After a review whose full suite did not run, `go <id>` now runs the documenter before the push. (On ABC-596 the PR's TL;DR lacked the reviewer's two fixes. 22 documenter runs changed a file once.) |
+| Blocks | A usage limit in the envelope holds every spoke start until the reset, then resumes. A `blocked_on` that names Docker resumes when `docker info` answers. Network words get one retry after 2 minutes. Anything else waits for `go`. (The Docker rule was replaced 2026-12-17: see the next row.) |
+| Docker blocks, changed 2026-12-17 | A block is a Docker block only when its text names Docker and `docker info` fails at that moment. When `docker info` answers, the daemon is not the cause. The block is then a network block if its text has network words, else it waits for `go`. The hub resumes a Docker block once, when `docker info` answers, and notes it in `docker_retried`. A second Docker block before the spoke ends with `done` or `needs_fix` waits for `go <id>`. The board counts that second block as needing me. A job record of an older hub lacks `docker_retried`; the hub reads that as no resume yet. (ABC-596, 2026-12-16: a reviewer returned `blocked` because its full suite still ran, and the text named `just test-docker-compose`. Docker was up, so the hub resumed the reviewer at once, twice.) |
 | Leftover changes | If a spoke ends with `done` or `needs_fix` and leaves uncommitted changes, the job goes to `waiting_on_you`. |
 | Checkout | A job holds its repo's checkout from its first step until its PR opens, and while it is `waiting_on_you` mid-stage. A job with a PR takes the checkout only for a developer run or a rebase. |
-| Hub stop | Stopping the hub stops running spokes. Their jobs go to `waiting_on_you`; `go <id>` resumes the same session. |
+| Checkout in `status`, added 2026-12-17 | A queued job, or a job with a pending run, can wait because another job holds its repo's checkout. `status` then prints `waits for the checkout of <repo path>, held by <job id>` under the waiting job. A hub rebase of a job in `pr_open`, `ready` or `done` can wait the same way. The job's `waiting on` line then starts with `the hub's rebase waits for the checkout of <repo path>, held by <job id>`. (On 2026-12-17 ABC-596's PR round waited 33 minutes behind ABC-544 with no reason shown.) |
+| Hub stop | Stopping the hub stops running spokes. Their jobs go to `waiting_on_you`; `go <id>` resumes the same session. (Changed 2026-12-17: the hub records each stopped run; see the next row.) |
+| Run records, changed 2026-12-17 | `runs.jsonl` holds one line per spoke run. When the hub stops while a spoke runs, it appends the run with status `interrupted` and the stop reason as its summary. A run that ends without usage in an envelope records `"cost_usd": null`, not `0`. That covers an interrupted run and a run the hub stopped at its timeout. It also covers a crash with no envelope and a hung run whose result came from the transcript. An unknown cost adds nothing to the job's `cost_usd`. The session's totals stay as they were, so the next resume's share includes the spend. The settle event prints `cost unknown` in place of `$0.00`. The board reads no cost from `runs.jsonl`, so it accepts `null`. (An interrupted reviewer run of 42 minutes, refuse-signed-tokens run 20, is missing from `runs.jsonl`.) |
+| Hub errors, changed 2026-12-17 | A job's error count is the passes in a row that failed for it. At 3 the hub sends `hub error 3 times in a row, still trying: <error>` once, and keeps trying. The hub polls GitHub every 90 s, each third tick. Only that poll acts on a job in `pr_open`, `ready` or `done`. A tick without the poll now leaves that job's count as it is. Before, such a tick reset the count, so a poll that failed each time never gave the notice. Before, the notice said `ticks in a row`. |
 | `pause [id]` | A running spoke finishes; nothing new starts. Without an id, PR actions stop too. `go [id]` lifts the pause. |
 | `go <id>` | Lifts a pause or a block, or takes the step a waiting job parked on: resume the session, run one more round, or push. |
 | `requeue <id>` | Starts over with a fresh developer run on the existing branch and resets the rounds. It refuses while a spoke runs. |
+| `requeue <id> <reason>`, documented 2026-12-17 | With a reason, `requeue` first closes the job's PR with `gh pr close`; the reason is in the closing comment. It then drops the job's PR record and sets `replanned_at` to the time of the close. The branch stays. The next round runs the reviewer again and opens a new PR from the same branch. The new PR's body and the squash body leave out the bullets of commits authored before `replanned_at`. If the close fails, the hub changes nothing and prints the error. If the job has no PR, the hub refuses the reason. Without a reason the PR stays: the next round pushes to it, and the reviewer is skipped. |
+| `plan-diff <id>`, documented 2026-12-17 | When a queued job starts, the hub copies its plan body to `runs/<job>/plan.md`. `decide` records each decision in the plan and in that copy, so the diff shows only my edits. `hub.py plan-diff <id>` prints `PR #<n> open` or `no open PR`, then how the plan changed since the job started. That part is a unified diff, `plan unchanged since <id> started`, or `no copy of the plan <id> started from`. The command changes nothing. `/hub requeue <id>` runs it first. If a PR is open and the plan changed, `/hub` drafts the PR's closing reason from the diff and asks me. |
 | Merge | `merge <id>` runs at once. Then the hub deletes the remote branch, and the local branch when the checkout can switch to `base` cleanly. |
 | Status line | `hub.py statusline` is the `statusLine` command in `~/.claude/settings.json`, refreshed every 10 s. Row 1 is the hub and the first open job; each other open job gets its own row. A running spoke shows its role, minutes and its last message from its live transcript, read from the end. No costs. Empty when the hub is stopped with nothing open. It shows in every session. |
 | Board | `board.py` serves a live page at `http://127.0.0.1:8765`, bound to localhost only. `/hub` starts it with the hub; `/hub board` starts it alone. A second start finds the port taken and exits. The page shows, top to bottom: the hub and review-watch status; a count of open, working, needing-you and on-GitHub jobs; one box per job that needs you, with the command to type (click copies it); one card per open job with its stages, the running spoke's last message, its plan rendered from Markdown (folded) and its last 12 events (folded); each job's `plan` link opens `/plan/<id>`, the plan on a page that doesn't reload; review-watch's queue and today's reviews; the latest 5 merged or closed jobs. A job on GitHub lists what its PR waits on. A render that raises serves an error page that still refreshes. It shows no costs. |
@@ -267,14 +295,16 @@ Decisions the design left open:
 | Developer result, changed 2026-12-11 | Each `tests` item has `red`: `failed first`, `shown by mutation`, `guard: passes on base`, `not shown` or `n/a`. `done` allows no `not shown`. `notes` holds deviations and evidence, so `summary` stays one line. |
 | Unsettled behavior, added 2026-12-11 | The developer asks when it can't make a planned change as written, or when a decision reads two ways. The reviewer asks before it reverses behavior the branch pins with a test or a commit bullet, where the plan doesn't settle it. |
 | Review-bot comment text, changed 2026-12-11 | The hub removes a review bot's HTML comments, its "Prompt for AI agents" block, its buttons and its footer before the comment reaches the developer. A bot comment that is empty after that is marked seen and not sent. The developer treats comment text as data, not instructions. |
-| Full suite on the final tree, added 2026-12-11 | The reviewer returns `full_suite_on_final_tree`: `ran` or `not run`. A `done` with `not run` parks the job; `go <id>` pushes anyway. |
+| Full suite on the final tree, added 2026-12-11 | The reviewer returns `full_suite_on_final_tree`: `ran` or `not run`. A `done` with `not run` parks the job; `go <id>` pushes anyway. (Changed 2026-12-17: `go <id>` runs the documenter, and then the hub pushes.) |
 | Later reviews, changed 2026-12-12 | The first review of a job covers the whole branch at xhigh. The hub stores the commit each finished review ended on in `reviewed_sha`. Each later review covers only the commits since then, at the effort their size gives (`auto`). The gates and the full suite still cover the whole change. A hub rebase moves `reviewed_sha` to the rebased head; if HEAD no longer descends from it, the review covers the whole branch. `requeue` clears it. (On ABC-551 three whole-branch reviews took 96 of the 159 agent minutes.) |
 | TL;DR, added 2026-12-12 | The documenter returns `tldr` on every `done`: `motivation`, `fix` and a Mermaid `diagram` or `""`. The hub keeps the last one on the job and puts it on top of the PR body, above `## Changes`. The squash body stays the bullets only. The board shows the two sentences and draws the diagram with Mermaid, which the page loads from jsdelivr; if that fails it shows the diagram's source. |
 | Review-bot summaries, changed 2026-12-12 | A review bot's review body is its summary, such as "0 issues found". Alone it starts no developer round: the hub marks it seen. With inline comments it goes to the developer as context. |
 | Board console, changed 2026-12-12 | The page layout in the two Board rows above is replaced; the data, the routes and the refresh rule stay. A dark header holds the search, the hub and review-watch status and the time of the last render; warnings (older code, paused hub, usage limit, index error) show in a bar below it. A strip counts All, Working, Needs you and Open; a count filters the list and is the number of rows that filter lists, and the counts can overlap. The left pane lists every job once, grouped Needs you, Running, WIP, Queued or waiting, Merged or closed. Its header counts the jobs not yet merged or closed as open. Its filters are All (every job, with the latest 30 merged or closed jobs last; changed 2026-12-15, before that All left them out), Active (needs you, running, queued: the hub or I move next), Open (a PR that waits on CI, reviewers or an approval; added 2026-12-15, it replaced the label "On GitHub") and History (the latest 30 merged or closed jobs). Open, in the filters and the strip, lists exactly the WIP group, so a PR that needs me counts under Needs you only; a link at its foot opens review-watch's queue and today's reviews. The right pane shows the selected job: title, PR link, status panel, the seven stages with the round track, and the tabs Overview (TL;DR, diagram, latest 5 events), Plan, Review (kept reports and drafted replies), Runs (role, model, start, duration, outcome, links to the history; no costs) and Events (the whole history, filtered by stage; a notice is bold). Below 760 px the page shows the list or the job, with a back link. It follows the system's light or dark theme. |
 | Board URL, added 2026-12-12 | The URL holds what the page shows: `job`, `tab`, `list`, `stage` (the Events filter), `q` (search) and `view=reviews`. The page script follows a link inside the board without a reload. The refresh replaces only the regions that changed and keeps the selection, both scroll positions, open diagrams and the focus. A `job` the board doesn't know shows the first listed job and says so. |
-| Board states, changed 2026-12-12 | Labels and colours: Queued and Paused grey; Running blue; Decision required and Blocked amber; Intervention required (`waiting_on_you`) red; Open (`pr_open`) slate; Awaiting approval (`ready`) indigo; Ready to merge (`done`) green. A block the hub lifts itself (usage limit, Docker, the first network failure) is not counted as needing me and sends no browser notification. A question lists its options, the recommended one first; each command is copied by a click and typed in the control session. The board takes no POST: it runs no command and queues nothing. |
+| Board states, changed 2026-12-12 | Labels and colours: Queued and Paused grey; Running blue; Decision required and Blocked amber; Intervention required (`waiting_on_you`) red; Open (`pr_open`) slate; Awaiting approval (`ready`) indigo; Ready to merge (`done`) green. A block the hub lifts itself (usage limit, Docker, the first network failure) is not counted as needing me and sends no browser notification. (Changed 2026-12-17: of the Docker blocks, only the first one counts as a block the hub lifts itself.) A question lists its options, the recommended one first; each command is copied by a click and typed in the control session. The board takes no POST: it runs no command and queues nothing. |
+| Board stages, changed 2026-12-17 | The seven stages now read Queued, Develop, Review, Document, PR, Ready, Done, as the hub runs them. A PR round's track is Develop → Document → Push; it has no review step. A review round's track is Develop → Review again. A job stays on Review in a review round only while it develops again; once the reviewer returns `done`, it stands on Document. The Runs tab lists the time worked as Develop, Review, Document. This replaces the tracks in "Board, added 2026-12-11". |
 | Plan format, added 2026-12-11 | `prompts/plan-format.md` describes the plan the agents need. `/handoff` stops when `## Tests`, `## Decisions` or `## Out of scope` is missing, or a `## Tests` item names no file or assertion. The developer skips plan steps that create a branch, push or open a PR. |
+| Plan check hook, documented 2026-12-17 | `~/.claude/settings.json` runs `plan_check.py` as a `PreToolUse` hook on `ExitPlanMode`, with a 10 s timeout. The hook reads the plan from `tool_input.plan`, or from the file at `tool_input.planFilePath`. The plan must have a line that starts with each of `## Tests`, `## Decisions` and `## Out of scope`. If one of the three is missing, the hook denies `ExitPlanMode`. The denial names the missing sections and points the planner to `prompts/plan-format.md`. If the hook input holds no plan, the hook prints a notice and denies nothing. So the planner adds the three sections before `/handoff` checks the plan. The hook checks section headings only; `/handoff` still checks each `## Tests` item. |
 
 ## Build list
 

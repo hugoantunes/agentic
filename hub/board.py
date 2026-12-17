@@ -303,16 +303,17 @@ def staged_events(events: list) -> list:
     return staged
 
 
-STAGES = (("queued", "Queued"), ("developer", "Develop"), ("documenter", "Document"), ("reviewer", "Review"), ("pr", "PR"), ("ready", "Ready"), ("done", "Done"))
+STAGES = (("queued", "Queued"), ("developer", "Develop"), ("reviewer", "Review"), ("documenter", "Document"), ("pr", "PR"), ("ready", "Ready"), ("done", "Done"))
 STAGE_OF_STATE = {
     hub.QUEUED: "queued", hub.DEVELOPING: "developer", hub.DOCUMENTING: "documenter", hub.REVIEWING: "reviewer",
     hub.PR_OPEN: "pr", hub.READY: "ready", hub.DONE: "done",
 }
-ROUND_STEPS = (("developer", "Develop"), ("documenter", "Document"), ("reviewer", "Review"))
+ROUND_STEPS = (("developer", "Develop"), ("reviewer", "Review"), ("documenter", "Document"))
+PR_ROUND_STEPS = (("developer", "Develop"), ("documenter", "Document"), ("push", "Push"))
+REVIEW_ROUND_STEPS = (("developer", "Develop"), ("reviewer", "Review again"))
 ROUND_EVENT = re.compile(r"^PR #\d+: (.*?)(?:; developer round \d+(?:/\d+)?|, after \d+ developer rounds)")
 FINISHED_EVENT = re.compile(r"^finished: (.*?);")
 NEEDS_TITLES = {"attention": "Needs you", "error": "Intervention required", "good": "Ready to merge"}
-SELF_CLEARING_BLOCKS = ("usage_limit", "docker")
 EVENT_STAGES = (
     (re.compile(r"^(?:the )?developer\b"), "developer"),
     (re.compile(r"^(?:the )?documenter\b"), "documenter"),
@@ -910,11 +911,13 @@ def job_stage(job: dict) -> str:
 
 
 def clears_itself(job: dict) -> bool:
-    """True for a block the hub lifts without the user: a usage limit, Docker, or the first network failure."""
+    """True for a block the hub lifts without the user: a usage limit, the first Docker block, or the first network failure."""
     hold = job["hold"]
     if not hold or hold["kind"] != "blocked":
         return False
-    return hold["on"] in SELF_CLEARING_BLOCKS or (hold["on"] == "network" and not job["network_retried"])
+    if hold["on"] == "docker":
+        return not hub.docker_retried(job)
+    return hold["on"] == "usage_limit" or (hold["on"] == "network" and not job["network_retried"])
 
 
 def job_needs(job: dict) -> Optional[tuple]:
@@ -1046,14 +1049,14 @@ def role_seconds(job: dict) -> dict:
 def job_round(job: dict) -> Optional[tuple]:
     """The round the job is in when it went back to an earlier stage, as (stage it returns to, label), or None.
 
-    A job with a PR that is developing again is still at its PR; one the reviewer sent back is still in review.
+    A job with a PR that is developing again is still at its PR; one the reviewer sent back to the developer is still in review.
     """
     stage = job_stage(job)
     if is_finished(job) or stage not in dict(ROUND_STEPS):
         return None
     if job["pr"]:
         return "pr", f"Fixing PR feedback, round {job['rounds']['pr']}"
-    if job["rounds"]["review"] and stage != "reviewer":
+    if job["rounds"]["review"] and stage == "developer":
         return "reviewer", f"Fixing review findings, round {job['rounds']['review']}"
     return None
 
@@ -1067,13 +1070,17 @@ def round_reason(job: dict, anchor: str, events: list) -> str:
 
 
 def round_track(job: dict, events: list) -> str:
-    """The steps of the current round, shown under the stage the job returns to."""
+    """The steps of the current round, shown under the stage the job returns to.
+
+    A PR round has no review step: a job an older hub left on the review stage with a PR is at its push.
+    """
     current = job_round(job)
     if not current:
         return ""
     anchor, label = current
-    steps = ROUND_STEPS + (("push", "Push"),) if anchor == "pr" else ROUND_STEPS[:2] + (("reviewer", "Review again"),)
-    position = [key for key, _ in steps].index(job_stage(job)) if (anchor, job_stage(job)) != ("reviewer", "reviewer") else 0
+    steps = PR_ROUND_STEPS if anchor == "pr" else REVIEW_ROUND_STEPS
+    keys = [key for key, _ in steps]
+    position = keys.index(job_stage(job)) if job_stage(job) in keys else len(steps) - 1
     if job["next_run"] and job["next_run"]["role"] == hub.PUBLISH:
         position = len(steps) - 1
     kinds = ("done" if index < position else "todo" if index > position else "current" for index in range(len(steps)))
@@ -1262,7 +1269,7 @@ def pr_body(job: dict) -> str:
     waits = job["pr"].get("waiting_on") or []
     lead = {
         hub.PR_OPEN: "The PR is open on GitHub.",
-        hub.READY: "Green build, no open review thread, branch updated. It waits for an approval; it cannot merge before that.",
+        hub.READY: "Green build, no open review thread, no conflict, no base migration missing. It waits for an approval; it cannot merge before that.",
         hub.DONE: f"Ready and approved. Type {command('merge ' + job['id'])} in the control session.",
     }[job["state"]]
     waiting = f'<p>Waiting on:</p><ul class="waits">{"".join(f"<li>{escape(wait)}</li>" for wait in waits)}</ul>' if waits else ""

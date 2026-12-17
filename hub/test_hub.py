@@ -68,6 +68,7 @@ step = script[role].pop(0)
 script_path.write_text(json.dumps(script))
 time.sleep(step.get("sleep", 0))
 for name, content in step.get("write", {}).items():
+    Path(name).parent.mkdir(parents=True, exist_ok=True)
     Path(name).write_text(content)
 for command in step.get("git", []):
     subprocess.run(["git", *command], check=True)
@@ -287,6 +288,9 @@ class HubTest(unittest.TestCase):
     def events(self) -> str:
         return (self.home / "events.log").read_text()
 
+    def runs(self, job_id: str = "ABC-400") -> list:
+        return [json.loads(line) for line in (self.home / "runs" / job_id / "runs.jsonl").read_text().splitlines()]
+
     def enqueue(self, title: str = TITLE, plan: Path = None) -> dict:
         return self.hub.enqueue(str(plan or self.plan), self.repo, title)
 
@@ -384,25 +388,29 @@ class PipelineTest(HubTest):
         self.assertEqual(self.hub.load_state()["checkouts"], {})
 
         calls = self.calls()
-        self.assertEqual([call["role"] for call in calls], ["developer", "documenter", "reviewer"])
+        self.assertEqual([call["role"] for call in calls], ["developer", "reviewer", "documenter"])
         self.assertEqual(calls[0]["prompt"], f"/tdd-ticket --plan {self.plan}\n")
-        documenter_prompt = calls[1]["prompt"]
+        documenter_prompt = calls[2]["prompt"]
         self.assertIn(f"- Plan: {self.plan}\n- Repo: {self.repo}, branch `{branch}`, base `origin/master`\n- PR title: {TITLE}\n", documenter_prompt)
         self.assertTrue(documenter_prompt.startswith("You are the documenter for job ABC-400."))
         self.assertEqual(re.findall(r"\{(?:plan|repo|branch|base|title|id)\}", documenter_prompt), [])
-        self.assertEqual(calls[2]["prompt"], f"/local-review --branch --headless --plan {self.plan}\n")
-        developer_args, documenter_args, reviewer_args = calls[0]["args"], calls[1]["args"], calls[2]["args"]
+        self.assertEqual(calls[1]["prompt"], f"/local-review --branch --headless --plan {self.plan}\n")
+        developer_args, reviewer_args, documenter_args = calls[0]["args"], calls[1]["args"], calls[2]["args"]
         self.assertEqual(
             [documenter_args[documenter_args.index(flag) + 1] for flag in ("--model", "--effort", "--max-budget-usd")],
             ["sonnet", "high", "5"],
         )
         self.assertIn('{"advisorModel": "opus"}', documenter_args)
-        self.assertNotIn("needs_fix", json.loads(documenter_args[documenter_args.index("--json-schema") + 1])["properties"]["status"]["enum"])
+        documenter_schema = json.loads(documenter_args[documenter_args.index("--json-schema") + 1])
+        reviewer_schema = json.loads(reviewer_args[reviewer_args.index("--json-schema") + 1])
+        self.assertIn("needs_fix", documenter_schema["properties"]["status"]["enum"])
+        self.assertEqual(documenter_schema["properties"]["fix_requests"], reviewer_schema["properties"]["fix_requests"])
+        self.assertIn("fix_requests", documenter_schema["required"])
         self.assertEqual(developer_args[developer_args.index("--model") + 1], "sonnet")
         self.assertIn('{"advisorModel": "opus"}', developer_args)
         self.assertEqual(reviewer_args[reviewer_args.index("--model") + 1], "opus")
         self.assertNotIn("--settings", reviewer_args)
-        self.assertEqual(json.loads(reviewer_args[reviewer_args.index("--json-schema") + 1])["properties"]["status"]["enum"][1], "needs_fix")
+        self.assertEqual(reviewer_schema["properties"]["status"]["enum"][1], "needs_fix")
         runs = [json.loads(line) for line in (self.home / "runs" / "ABC-400" / "runs.jsonl").read_text().splitlines()]
         self.assertEqual([entry["advisor_calls"] for entry in runs], [1, 1, 1])
         self.assertIn("claude-opus-5-5", runs[0]["model_usage"])
@@ -440,7 +448,7 @@ class PipelineTest(HubTest):
         self.assertIn("! ABC-400: documenter skipped", self.events())
 
     def test_leftover_changes_after_done_wait_for_the_user(self):
-        self.script(developer=[{"write": {"stray.txt": "x"}, "result": {"status": "done"}}], documenter=[{"result": {"status": "done"}}])
+        self.script(developer=[{"write": {"stray.txt": "x"}, "result": {"status": "done"}}], reviewer=[{"result": {"status": "done"}}])
         self.enqueue()
         self.tick(2)
         job = self.job()
@@ -450,7 +458,7 @@ class PipelineTest(HubTest):
         run("git", "commit", "--quiet", "-m", "fix/ABC-400: stray\n\n- stray", cwd=self.repo)
         self.control(self.hub.go, "ABC-400")
         self.tick()
-        self.assertEqual(self.job()["state"], "documenting")
+        self.assertEqual(self.job()["state"], "reviewing")
 
 
 class DecisionTest(HubTest):
@@ -477,7 +485,7 @@ class DecisionTest(HubTest):
         self.assertEqual(resumed["session"], first["session"])
         self.assertIn("Answer: yes, keep it", resumed["prompt"])
         self.tick()
-        self.assertEqual(self.job()["state"], "documenting")
+        self.assertEqual(self.job()["state"], "reviewing")
         runs = [json.loads(line) for line in (self.home / "runs" / "ABC-400" / "runs.jsonl").read_text().splitlines()]
         self.assertEqual([(entry["resumed"], entry["cost_usd"], entry["advisor_calls"]) for entry in runs], [(False, 0.5, 1), (True, 0.5, 1)])
         self.assertEqual(runs[1]["model_usage"]["claude-opus-5-5"], {"costUSD": 0.2, "inputTokens": 100, "contextWindow": 1000000})
@@ -496,7 +504,10 @@ class DecisionTest(HubTest):
         self.control(lambda state: self.hub.go(state, "ABC-400"))
         self.tick(2)
         runs = [json.loads(line) for line in (self.home / "runs" / "ABC-400" / "runs.jsonl").read_text().splitlines()]
-        self.assertEqual([(entry["status"], entry["cost_usd"], entry["advisor_calls"]) for entry in runs], [("failed", 0, 0), ("done", 1.0, 2)])
+        self.assertEqual([(entry["status"], entry["cost_usd"], entry["advisor_calls"]) for entry in runs], [("failed", None, 0), ("done", 1.0, 2)])
+        self.assertIn("developer failed after 0 min, cost unknown: Traceback: boom", self.events())
+        self.assertIn("developer done after 0 min, $1.00, 2 advisor calls", self.events())
+        self.assertEqual(self.job()["cost_usd"], 1.0)
 
     def test_plain_text_questions_keep_their_whole_text_with_one_decision_each(self):
         long_question = "1. Which fix? " + "evidence " * 80 + "Options: (A) serialize the fallback (B) keep it"
@@ -570,8 +581,12 @@ class ReviewRoundsTest(HubTest):
         self.enqueue()
         self.tick_until(lambda job: job["state"] == "waiting_on_you")
         self.assertIn("the full suite did not run on the committed tree (skill suite only)", self.job()["waiting"]["reason"])
+        self.assertIn("`go ABC-400` runs the documenter", self.events())
+        self.assertEqual([call["role"] for call in self.calls()], ["developer", "reviewer"])
         self.control(self.hub.go, "ABC-400")
         self.tick_until(lambda job: job["state"] == "pr_open")
+        self.assertEqual([call["role"] for call in self.calls()], ["developer", "reviewer", "documenter"])
+        self.assertEqual(self.remote_head(self.job()["branch"]), run("git", "rev-parse", "HEAD", cwd=self.repo))
 
     def test_findings_go_back_to_the_developer_each_round_until_the_review_passes(self):
         fix = {"claim": "empty list crashes", "location": "app.py:1", "evidence": "pytest -k empty failed", "fix": "guard it"}
@@ -582,14 +597,43 @@ class ReviewRoundsTest(HubTest):
         )
         self.enqueue()
         self.tick_until(lambda job: job["state"] == "pr_open", limit=40)
+        self.assertEqual([call["role"] for call in self.calls()], ["developer", "reviewer"] * 4 + ["documenter"])
         developer_prompts = [call["prompt"] for call in self.calls() if call["role"] == "developer"]
-        self.assertEqual(len(developer_prompts), 4)
         reviewer_prompts = [call["prompt"] for call in self.calls() if call["role"] == "reviewer"]
         self.assertEqual(reviewer_prompts[0], f"/local-review --branch --headless --plan {self.plan}\n")
         first_reviewed = run("git", "rev-parse", "HEAD~3", cwd=self.repo)
         self.assertEqual(reviewer_prompts[1], f"/local-review auto --since {first_reviewed} --headless --plan {self.plan}\n")
         findings = developer_prompts[1].split("--findings ")[1].strip()
-        self.assertIn("1. empty list crashes (`app.py:1`)", Path(findings).read_text())
+        self.assertIn("# Reviewer findings: reviewer step\n\n1. empty list crashes (`app.py:1`)", Path(findings).read_text())
+
+    def test_a_documenter_needs_fix_sends_its_findings_to_the_developer_and_the_order_starts_again(self):
+        fix = {"claim": "an archived project must answer 410", "location": "app.py:1", "evidence": "the plan's decision of today", "fix": "answer 410"}
+        steps = self.happy_steps()
+        steps["developer"].append({"write": {"gone.py": "1\n"}, "commit": "fix/ABC-400: answer 410\n\n- an archived project answers 410", "result": {"status": "done"}})
+        steps["reviewer"].append({"result": {"status": "done"}})
+        needs_fix = {"status": "needs_fix", "summary": "the decision changes the code", "fix_requests": [fix]}
+        steps["documenter"].insert(0, {"write": {"NOTES.md": "notes\n"}, "commit": "fix/ABC-400: notes", "result": needs_fix})
+        self.script(**steps)
+        self.enqueue()
+        self.tick_until(lambda job: job["seq"] == 4)
+        job = self.job()
+        self.assertEqual((job["state"], job["rounds"]), ("developing", {"review": 0, "pr": 0}))
+        self.assertEqual(job["reviewed_sha"], run("git", "rev-parse", "HEAD~2", cwd=self.repo))
+        developer = self.calls()[-1]
+        findings = Path(developer["prompt"].split("--findings ")[1].strip()).read_text()
+        self.assertIn("# Documenter findings: the decision changes the code\n\n1. an archived project must answer 410 (`app.py:1`)", findings)
+
+        self.tick_until(lambda job: job["state"] == "pr_open")
+        self.assertEqual([call["role"] for call in self.calls()], ["developer", "reviewer", "documenter"] * 2)
+        self.assertEqual(self.calls()[4]["prompt"], f"/local-review auto --since {job['reviewed_sha']} --headless --plan {self.plan}\n")
+
+    def test_a_developer_that_returns_needs_fix_is_refused(self):
+        self.script(developer=[{"result": {"status": "needs_fix", "fix_requests": []}}])
+        self.enqueue()
+        self.tick(2)
+        job = self.job()
+        self.assertEqual(job["state"], "waiting_on_you")
+        self.assertIn("the developer returned needs_fix, which only the reviewer and the documenter may return", job["waiting"]["reason"])
 
 
 class PullRequestTest(HubTest):
@@ -847,6 +891,25 @@ class PullRequestTest(HubTest):
         self.assertEqual((job["state"], job["pr"]["waiting_on"][0]), ("pr_open", "1 check running (smoke)"))
         self.assertIn("! ABC-400: PR #100 is no longer ready: 1 check running (smoke)", self.events())
 
+    def test_new_comments_inside_the_quiet_window_take_the_job_out_of_done(self):
+        head = self.reach_pr_open()["pushed_sha"]
+        self.green_view(head, reviewDecision="APPROVED")
+        self.tick()
+        self.assertEqual(self.job()["state"], "done")
+
+        fresh = iso(datetime.now(timezone.utc))
+        comment = {"id": 31, "user": {"login": "sebastian", "type": "User"}, "body": "one more thing", "html_url": "u31", "created_at": fresh}
+        self.update_gh(lambda state: state["api"].update({"repos/acme/widgets/issues/100/comments": [comment]}))
+        self.tick()
+        job = self.job()
+        wait = "1 new comment; the developer gets them after 5 quiet min"
+        self.assertEqual((job["state"], job["pr"]["ready_sha"], job["pr"]["waiting_on"]), ("pr_open", "", [wait]))
+        self.assertIn(f"! ABC-400: PR #100 is no longer ready to merge: {wait}", self.events())
+        with self.assertRaisesRegex(self.hub.HubError, "pr_open, not done"):
+            self.control(lambda state: self.hub.merge(state, self.hub.find_job(state, "ABC-400")))
+        self.assertEqual(self.read_gh()["merges"], [])
+        self.assertEqual(len(self.calls()), 3)
+
     def test_open_review_threads_of_bots_and_people_block_ready_until_the_hub_resolves_them_with_the_developers_replies(self):
         head = self.reach_pr_open()["pushed_sha"]
         bot_url = "https://github.com/acme/widgets/pull/100#discussion_r11"
@@ -907,8 +970,111 @@ class PullRequestTest(HubTest):
             documenter=[{"result": {"status": "done"}}],
         )
         self.tick_until(lambda job: job["state"] == "pr_open" and job["rounds"]["pr"] == 1)
-        self.assertEqual([call["role"] for call in self.calls()], ["developer", "documenter", "reviewer", "developer", "documenter"])
+        self.assertEqual([call["role"] for call in self.calls()], ["developer", "reviewer", "documenter", "developer", "documenter"])
         self.assertEqual(self.remote_head(job["branch"]), run("git", "rev-parse", "HEAD", cwd=self.repo))
+
+    def reach_pr_open_an_hour_ago(self) -> dict:
+        an_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
+        with mock.patch.dict(os.environ, {"GIT_AUTHOR_DATE": f"{int(an_hour_ago.timestamp())} +0000"}):
+            return self.reach_pr_open()
+
+    def test_a_pr_round_whose_commits_carry_no_bullet_skips_the_documenter(self):
+        job = self.reach_pr_open_an_hour_ago()
+        settled = iso(datetime.now(timezone.utc) - timedelta(minutes=10))
+        comment = {"id": 21, "user": {"login": "sebastian", "type": "User"}, "body": "typo in the comment", "html_url": "u21", "created_at": settled}
+        self.update_gh(lambda state: state["api"].update({"repos/acme/widgets/issues/100/comments": [comment]}))
+        self.script(developer=[{"write": {"note.py": "# skips empty entries\n"}, "commit": "fix/ABC-400: fix a typo in a comment", "result": {"status": "done"}}])
+        self.tick_until(lambda job: job["state"] == "pr_open" and job["rounds"]["pr"] == 1)
+        self.assertEqual([call["role"] for call in self.calls()], ["developer", "reviewer", "documenter", "developer"])
+        head = self.remote_head(job["branch"])
+        self.assertEqual(head, run("git", "rev-parse", "HEAD", cwd=self.repo))
+        self.assertNotEqual(head, job["pushed_sha"])
+        self.assertIn("- ABC-400: documenter skipped: the round's commits carry no `- ` bullet, so the round changed no behavior", self.events())
+        self.assertEqual(self.events().count("documenter skipped"), 1)
+
+    def test_a_documenter_needs_fix_in_a_pr_round_stays_in_the_round_so_the_documenter_runs_again_after_the_fix(self):
+        job = self.reach_pr_open_an_hour_ago()
+        settled = iso(datetime.now(timezone.utc) - timedelta(minutes=10))
+        comment = {"id": 21, "user": {"login": "sebastian", "type": "User"}, "body": "please also log it", "html_url": "u21", "created_at": settled}
+        self.update_gh(lambda state: state["api"].update({"repos/acme/widgets/issues/100/comments": [comment]}))
+        fix = {"claim": "the log line must name the project", "location": "log.py:1", "evidence": "the plan's decision of today", "fix": "name the project"}
+        self.script(
+            developer=[
+                {"write": {"log.py": "1\n"}, "commit": "fix/ABC-400: log it\n\n- logs it", "result": {"status": "done"}},
+                {"write": {"log.py": "2\n"}, "commit": "fix/ABC-400: name the project in the log line", "result": {"status": "done"}},
+            ],
+            documenter=[{"sleep": 1.1, "result": {"status": "needs_fix", "fix_requests": [fix]}}, {"result": {"status": "done"}}],
+        )
+        self.tick_until(lambda job: job["state"] == "pr_open" and job["rounds"]["pr"] == 1)
+        calls = self.calls()[3:]
+        self.assertEqual([call["role"] for call in calls], ["developer", "documenter", "developer", "documenter"])
+        self.assertIn("--findings ", calls[2]["prompt"])
+        self.assertEqual(self.job()["rounds"], {"review": 0, "pr": 1})
+        self.assertNotIn("documenter skipped", self.events())
+        self.assertEqual(self.remote_head(job["branch"]), run("git", "rev-parse", "HEAD", cwd=self.repo))
+
+    def post_settled_comment(self, body: str = "please also log it"):
+        settled = iso(datetime.now(timezone.utc) - timedelta(minutes=10))
+        comment = {"id": 21, "user": {"login": "sebastian", "type": "User"}, "body": body, "html_url": "u21", "created_at": settled}
+        self.update_gh(lambda state: state["api"].update({"repos/acme/widgets/issues/100/comments": [comment]}))
+
+    def pr_round_with_a_decision(self, before_question: dict, after_answer: dict) -> list:
+        """Run a PR round whose developer asks and is resumed over a second later; return the round's calls as (role, resumed)."""
+        self.reach_pr_open_an_hour_ago()
+        self.post_settled_comment()
+        question = {"status": "needs_decision", "questions": ["1. Log at info or debug?"]}
+        self.script(
+            developer=[{**before_question, "result": question}, {**after_answer, "result": {"status": "done"}}],
+            documenter=[{"result": {"status": "done"}}],
+        )
+        self.tick_until(lambda job: job["hold"] is not None)
+        time.sleep(1.1)
+        self.control(lambda state: self.hub.decide(self.hub.find_job(state, "ABC-400"), "info"))
+        self.tick_until(lambda job: job["state"] == "pr_open")
+        return [(call["role"], call["resumed"]) for call in self.calls()[3:]]
+
+    def test_a_resumed_pr_round_developer_keeps_the_rounds_start_so_a_bullet_from_before_its_question_counts(self):
+        before_question = {"write": {"log.py": "1\n"}, "commit": "fix/ABC-400: log it\n\n- logs it"}
+        after_answer = {"write": {"log.py": "2\n"}, "commit": "fix/ABC-400: log at info"}
+        calls = self.pr_round_with_a_decision(before_question, after_answer)
+        self.assertEqual(calls, [("developer", False), ("developer", True), ("documenter", False)])
+        self.assertNotIn("documenter skipped", self.events())
+
+    def test_leftovers_of_a_pr_round_committed_with_a_bullet_before_go_get_the_documenter(self):
+        job = self.reach_pr_open_an_hour_ago()
+        self.post_settled_comment()
+        self.script(developer=[{"write": {"log.py": "1\n"}, "result": {"status": "done"}}], documenter=[{"result": {"status": "done"}}])
+        self.tick_until(lambda job: job["state"] == "waiting_on_you")
+        self.assertIn("left uncommitted changes", self.job()["waiting"]["reason"])
+        self.assertIn("`go ABC-400` runs the documenter", self.events())
+        run("git", "add", "log.py", cwd=self.repo)
+        run("git", "commit", "--quiet", "-m", "fix/ABC-400: log it\n\n- logs it", cwd=self.repo)
+        self.control(self.hub.go, "ABC-400")
+        self.tick_until(lambda job: job["state"] == "pr_open")
+        self.assertEqual([call["role"] for call in self.calls()[3:]], ["developer", "documenter"])
+        self.assertNotIn("documenter skipped", self.events())
+        self.assertEqual(self.remote_head(job["branch"]), run("git", "rev-parse", "HEAD", cwd=self.repo))
+
+    def test_requeue_inside_a_pr_round_starts_over_on_the_whole_branch_so_the_documenter_runs(self):
+        self.reach_pr_open_an_hour_ago()
+        self.post_settled_comment()
+        self.script(developer=[{"result": {"status": "failed", "summary": "stop here"}}])
+        self.tick_until(lambda job: job["state"] == "waiting_on_you")
+        self.script(developer=[{"result": {"status": "done"}}], documenter=[{"result": {"status": "done"}}])
+        self.requeue()
+        self.tick_until(lambda job: job["state"] == "pr_open")
+        self.assertEqual([call["role"] for call in self.calls()[3:]], ["developer", "developer", "documenter"])
+        self.assertNotIn("documenter skipped", self.events())
+
+    def test_a_conflict_round_skips_the_documenter_because_a_rebase_keeps_each_commits_author_date(self):
+        job = self.reach_pr_open_an_hour_ago()
+        self.other_clone_commits("app.py", "projects = ['conflict']\n")
+        self.set_view("100", headRefOid=job["pushed_sha"], mergeStateStatus="DIRTY")
+        self.script(developer=[{"git": [["fetch", "--quiet", "origin", "master"], ["rebase", "--quiet", "-X", "theirs", "origin/master"]], "result": {"status": "done"}}])
+        self.tick_until(lambda job: job["state"] == "pr_open" and job["rounds"]["pr"] == 1)
+        self.assertEqual([call["role"] for call in self.calls()], ["developer", "reviewer", "documenter", "developer"])
+        self.assertEqual(self.remote_head(job["branch"]), run("git", "rev-parse", "HEAD", cwd=self.repo))
+        self.assertIn("documenter skipped: the round's commits carry no `- ` bullet", self.events())
 
     def test_a_reply_to_a_review_bots_summary_is_dropped(self):
         self.reach_pr_open()
@@ -971,35 +1137,314 @@ class PullRequestTest(HubTest):
         self.assertEqual(self.read_gh()["thread_replies"], [])
         self.assertIn("! ABC-400: 1 review comment on PR #100 still open", self.events())
 
-    def test_a_branch_behind_master_waits_for_a_green_build_then_is_rebased_once_before_it_is_ready(self):
+    def test_a_branch_behind_master_is_ready_without_a_rebase_and_a_record_of_an_older_hub_loads(self):
         job = self.reach_pr_open()
+        self.control(lambda state: state["jobs"]["ABC-400"]["pr"].update(updated=False))
         self.other_clone_commits("NEWS.md", "news\n")
-        self.set_view("100", headRefOid=job["pushed_sha"], statusCheckRollup=[{"__typename": "CheckRun", "name": "smoke", "status": "IN_PROGRESS"}])
+        self.set_view("100", headRefOid=job["pushed_sha"], statusCheckRollup=[self.running_check()])
+        self.tick()
+        self.assertEqual(self.job()["pr"]["waiting_on"], ["1 check running (ci-status)", "no approval yet"])
+
+        self.green_view(job["pushed_sha"])
+        self.tick()
+        ready = self.job()
+        self.assertEqual((ready["state"], ready["pushed_sha"], ready["pr"]["waiting_on"]), ("ready", job["pushed_sha"], ["no approval yet"]))
+        self.assertEqual(self.remote_head(job["branch"]), job["pushed_sha"])
+        self.assertNotIn("rebased PR #100", self.events())
+        ready_text = "its build is green, no review thread is open, it has no conflict and it lacks no base migration; it waits for an approval"
+        self.assertIn(f"! ABC-400: ready: PR #100 at {job['pushed_sha'][:12]}: {ready_text}", self.events())
+
+    def set_migrations(self, slug: str = "acme/widgets"):
+        (self.home / "repos.json").write_text(json.dumps({slug: {"migrations": "db/versions"}}))
+
+    def test_a_base_migration_the_head_lacks_is_rebased_in_once_the_rest_is_settled(self):
+        job = self.reach_pr_open()
+        self.set_migrations()
+        self.other_clone_commits("db/versions/002_add_owner.py", "revision = '002'\n")
+        self.set_view("100", headRefOid=job["pushed_sha"], statusCheckRollup=[self.running_check()])
         self.tick()
         waiting = self.job()
         self.assertEqual(waiting["pushed_sha"], job["pushed_sha"])
-        self.assertEqual(waiting["pr"]["waiting_on"][:2], ["1 check running (smoke)", "1 commit behind master; the hub rebases once the rest is settled"])
+        self.assertEqual(waiting["pr"]["waiting_on"][:2], ["1 check running (ci-status)", "1 migration commit behind master; the hub rebases once the rest is settled"])
 
         self.green_view(job["pushed_sha"])
         self.tick()
         rebased = self.job()
-        self.assertEqual((rebased["state"], rebased["pr"]["updated"]), ("pr_open", True))
+        self.assertEqual(rebased["state"], "pr_open")
         self.assertNotEqual(rebased["pushed_sha"], job["pushed_sha"])
         self.assertEqual(self.remote_head(job["branch"]), rebased["pushed_sha"])
-        self.assertTrue((Path(self.repo) / "NEWS.md").exists())
+        self.assertTrue((Path(self.repo) / "db/versions/002_add_owner.py").exists())
         self.assertIn("rebased PR #100 onto origin/master", self.events())
 
-        shutil.rmtree(self.root / "other")
-        self.other_clone_commits("MORE.md", "more\n")
         self.green_view(rebased["pushed_sha"])
         self.tick()
         ready = self.job()
-        self.assertEqual((ready["state"], ready["pushed_sha"]), ("ready", rebased["pushed_sha"]))
-        self.assertEqual(ready["pr"]["waiting_on"], ["no approval yet"])
+        self.assertEqual((ready["state"], ready["pushed_sha"], ready["pr"]["waiting_on"]), ("ready", rebased["pushed_sha"], ["no approval yet"]))
+
+        self.other_clone_commits("db/versions/003_add_team.py", "revision = '003'\n")
+        self.tick()
+        again = self.job()
+        self.assertEqual(again["state"], "pr_open")
+        self.assertNotEqual(again["pushed_sha"], rebased["pushed_sha"])
+        self.assertIn("! ABC-400: PR #100 is no longer ready: 1 migration commit behind master", self.events())
+
+    def test_a_base_commit_outside_the_migrations_path_or_in_a_repo_without_one_starts_no_rebase(self):
+        job = self.reach_pr_open()
+        self.set_migrations()
+        self.other_clone_commits("NEWS.md", "news\n")
+        self.green_view(job["pushed_sha"])
+        self.tick()
+        self.assertEqual((self.job()["state"], self.job()["pushed_sha"]), ("ready", job["pushed_sha"]))
+
+        self.set_migrations(slug="acme/gadgets")
+        self.other_clone_commits("db/versions/002_add_owner.py", "revision = '002'\n")
+        self.tick()
+        self.assertEqual((self.job()["state"], self.job()["pushed_sha"]), ("ready", job["pushed_sha"]))
+        self.assertNotIn("rebased PR #100", self.events())
+
+    def test_a_base_migration_goes_to_the_developer_when_the_branch_adds_a_migration_too(self):
+        steps = self.happy_steps()
+        steps["developer"][0]["write"]["db/versions/002_archive_flag.py"] = "revision = '002'\n"
+        self.script(**steps)
+        self.enqueue()
+        self.tick_until(lambda job: job["state"] == "pr_open")
+        job = self.job()
+        self.set_migrations()
+        self.other_clone_commits("db/versions/002_add_owner.py", "revision = '002'\n")
+        self.set_view("100", headRefOid=job["pushed_sha"], statusCheckRollup=[self.running_check()])
+        self.tick()
+        gap = "1 migration commit behind master, and the branch adds a migration"
+        self.assertEqual(self.job()["pr"]["waiting_on"][1], f"{gap}; the developer reorders the branch's migration once the rest is settled")
+
+        self.script(developer=[{"result": {"status": "needs_decision", "questions": ["1. Which migration comes first?"]}}])
+        self.green_view(job["pushed_sha"])
+        self.tick()
+        after = self.job()
+        self.assertEqual((after["state"], after["rounds"]["pr"], after["pushed_sha"]), ("developing", 1, job["pushed_sha"]))
+        developer = [call for call in self.calls() if call["role"] == "developer"][-1]
+        self.assertTrue(developer["prompt"].endswith("--migrations\n"))
+        self.assertIn(f"! ABC-400: PR #100: {gap}; developer round 1", self.events())
+        self.assertNotIn("rebased PR #100", self.events())
+
+    def test_a_conflict_while_taking_a_base_migration_goes_to_the_developer(self):
+        job = self.reach_pr_open()
+        self.set_migrations()
+        self.green_view(job["pushed_sha"])
+        self.tick()
+        self.assertEqual(self.job()["state"], "ready")
+
+        self.other_clone_commits("app.py", "projects = ['conflict']\n")
+        self.other_clone_commits("db/versions/002_add_owner.py", "revision = '002'\n")
+        self.script(developer=[{"result": {"status": "failed", "summary": "stop here"}}])
+        self.tick()
+        developer = [call for call in self.calls() if call["role"] == "developer"][-1]
+        self.assertTrue(developer["prompt"].endswith("--conflict\n"))
+        self.assertEqual(run("git", "rev-parse", "HEAD", cwd=self.repo), job["pushed_sha"])
+        self.assertEqual(run("git", "status", "--porcelain", cwd=self.repo), "")
+        events = self.events()
+        self.assertIn("! ABC-400: PR #100 is no longer ready: 1 migration commit behind master", events)
+        self.assertIn("! ABC-400: PR #100: conflict with origin/master in app.py; developer round 1", events)
+
+    def test_a_branch_that_only_changes_an_existing_migration_is_rebased_onto_a_new_base_migration(self):
+        self.other_clone_commits("db/versions/001_init.py", "revision = '001'\n")
+        steps = self.happy_steps()
+        steps["developer"][0]["write"]["db/versions/001_init.py"] = "revision = '001'\nindexed = True\n"
+        self.script(**steps)
+        self.enqueue()
+        self.tick_until(lambda job: job["state"] == "pr_open")
+        job = self.job()
+        self.set_migrations()
+        self.other_clone_commits("db/versions/002_add_owner.py", "revision = '002'\n")
+        self.green_view(job["pushed_sha"])
+        self.tick()
+        rebased = self.job()
+        self.assertEqual((rebased["state"], rebased["rounds"]["pr"], len(self.calls())), ("pr_open", 0, 3))
+        self.assertNotEqual(rebased["pushed_sha"], job["pushed_sha"])
+        self.assertIn("rebased PR #100 onto origin/master", self.events())
+
+    def reach_pr_open_with_a_branch_migration(self) -> dict:
+        steps = self.happy_steps()
+        steps["developer"][0]["write"]["db/versions/002_archive_flag.py"] = "revision = '002'\n"
+        self.script(**steps)
+        self.enqueue()
+        self.tick_until(lambda job: job["state"] == "pr_open")
+        return self.job()
+
+    def test_a_branch_that_adds_a_migration_gets_the_migrations_round_even_when_github_reports_a_conflict(self):
+        job = self.reach_pr_open_with_a_branch_migration()
+        self.set_migrations()
+        self.other_clone_commits("db/versions/002_add_owner.py", "revision = '002'\n")
+        self.script(developer=[{"result": {"status": "failed", "summary": "stop here"}}])
+        self.set_view("100", headRefOid=job["pushed_sha"], mergeStateStatus="DIRTY")
+        self.tick()
+        developer = [call for call in self.calls() if call["role"] == "developer"][-1]
+        self.assertTrue(developer["prompt"].endswith("--migrations\n"))
+        self.assertEqual(self.job()["pushed_sha"], job["pushed_sha"])
+        self.assertNotIn("rebased PR #100", self.events())
+
+    def developer_runs(self) -> int:
+        return len([call for call in self.calls() if call["role"] == "developer"])
+
+    def test_a_migrations_round_that_pushed_no_change_parks_the_job_at_the_same_head(self):
+        head = self.reach_pr_open_with_a_branch_migration()["pushed_sha"]
+        self.set_migrations()
+        self.other_clone_commits("db/versions/002_add_owner.py", "revision = '002'\n")
+        self.green_view(head)
+        self.script(developer=[{"result": {"status": "done"}}], documenter=[{"result": {"status": "done"}}])
+        self.tick_until(lambda job: job["rounds"]["pr"] == 1 and job["state"] == "pr_open")
+        self.assertEqual(self.developer_runs(), 2)
+        self.tick()
+        parked = self.job()
+        self.assertEqual((parked["state"], parked["rounds"]["pr"], parked["pushed_sha"], self.developer_runs()), ("waiting_on_you", 1, head, 2))
+        gap = "1 migration commit behind master, and the branch adds a migration"
+        self.assertIn(f"{gap}, still at {head[:12]} after a developer round with `--migrations` that pushed no change", parked["waiting"]["reason"])
+        self.control(self.hub.go, "ABC-400")
+        self.assertEqual(self.job()["state"], "pr_open")
+
+    def test_a_conflict_round_that_pushed_no_change_parks_the_job_at_the_same_head(self):
+        head = self.reach_pr_open()["pushed_sha"]
+        self.other_clone_commits("app.py", "projects = ['conflict']\n")
+        self.set_view("100", headRefOid=head, mergeStateStatus="DIRTY")
+        self.script(developer=[{"result": {"status": "done"}}], documenter=[{"result": {"status": "done"}}])
+        self.tick_until(lambda job: job["rounds"]["pr"] == 1 and job["state"] == "pr_open")
+        self.assertEqual(self.developer_runs(), 2)
+        self.tick()
+        parked = self.job()
+        self.assertEqual((parked["state"], parked["rounds"]["pr"], parked["pushed_sha"], self.developer_runs()), ("waiting_on_you", 1, head, 2))
+        conflict = "conflict with origin/master in app.py"
+        self.assertIn(f"{conflict}, still at {head[:12]} after a developer round with `--conflict` that pushed no change", parked["waiting"]["reason"])
+        self.assertEqual(run("git", "status", "--porcelain", cwd=self.repo), "")
+
+    def test_merge_is_refused_while_the_head_that_was_ready_lacks_a_base_migration(self):
+        head = self.reach_pr_open()["pushed_sha"]
+        self.set_migrations()
+        self.green_view(head, reviewDecision="APPROVED")
+        self.tick()
+        self.assertEqual(self.job()["state"], "done")
+        self.other_clone_commits("db/versions/002_add_owner.py", "revision = '002'\n")
+        with self.assertRaisesRegex(self.hub.HubError, "PR #100 is 1 migration commit behind master; the next poll takes the base migration in"):
+            self.control(lambda state: self.hub.merge(state, self.hub.find_job(state, "ABC-400")))
+        self.assertEqual(self.read_gh()["merges"], [])
+        self.assertEqual(self.job()["state"], "done")
+
+    def test_a_merge_state_github_has_not_computed_yet_keeps_the_pr_out_of_ready(self):
+        head = self.reach_pr_open()["pushed_sha"]
+        self.green_view(head, reviewDecision="APPROVED", mergeStateStatus="UNKNOWN")
+        self.tick()
+        job = self.job()
+        self.assertEqual((job["state"], job["pr"]["waiting_on"]), ("pr_open", ["GitHub has not computed the merge state yet"]))
+        self.assertNotIn("ABC-400: ready", self.events())
+        self.green_view(head, reviewDecision="APPROVED", mergeStateStatus="CLEAN")
+        self.tick()
+        self.assertEqual(self.job()["state"], "done")
+
+    def reach_done(self) -> str:
+        head = self.reach_pr_open()["pushed_sha"]
+        self.green_view(head, reviewDecision="APPROVED")
+        self.tick()
+        self.assertEqual(self.job()["state"], "done")
+        return head
+
+    def merge(self):
+        self.control(lambda state: self.hub.merge(state, self.hub.find_job(state, "ABC-400")))
+
+    def test_a_done_job_keeps_its_stage_while_github_has_not_computed_the_merge_state(self):
+        head = self.reach_done()
+        events = self.events()
+        self.green_view(head, reviewDecision="APPROVED", mergeStateStatus="UNKNOWN")
+        self.tick()
+        job = self.job()
+        held = ("done", head, ["GitHub has not computed the merge state yet"])
+        self.assertEqual((job["state"], job["pr"]["ready_sha"], job["pr"]["waiting_on"]), held)
+        self.assertEqual(self.events(), events)
+
+    def test_a_done_job_that_github_reports_behind_goes_back_to_pr_open_before_the_rebase(self):
+        head = self.reach_done()
+        self.other_clone_commits("other.py", "1\n")
+        self.green_view(head, reviewDecision="APPROVED", mergeStateStatus="BEHIND")
+        self.tick()
+        job = self.job()
+        self.assertEqual((job["state"], job["pr"]["ready_sha"]), ("pr_open", ""))
+        self.assertNotEqual(job["pushed_sha"], head)
+        events = self.events()
+        self.assertIn("! ABC-400: PR #100 is no longer ready to merge: GitHub reports the branch behind", events)
+        self.assertLess(events.index("is no longer ready to merge"), events.index("rebased PR #100 onto origin/master"))
+        with self.assertRaisesRegex(self.hub.HubError, "pr_open, not done"):
+            self.merge()
+
+    def test_requeue_after_an_unfinished_conflict_round_lets_the_hub_request_the_round_again(self):
+        head = self.reach_pr_open()["pushed_sha"]
+        self.other_clone_commits("app.py", "projects = ['conflict']\n")
+        self.set_view("100", headRefOid=head, mergeStateStatus="DIRTY")
+        stop = {"result": {"status": "failed", "summary": "stop here"}}
+        self.script(developer=[stop])
+        self.tick_until(lambda job: job["state"] == "waiting_on_you")
+        self.script(developer=[{"result": {"status": "done"}}, stop], documenter=[{"result": {"status": "done"}}])
+        self.requeue()
+        self.tick_until(lambda job: job["state"] == "pr_open")
+        self.assertEqual((self.job()["pushed_sha"], self.developer_runs()), (head, 3))
+        self.tick()
+        developer = [call for call in self.calls() if call["role"] == "developer"][-1]
+        self.assertEqual((self.developer_runs(), developer["prompt"].endswith("--conflict\n")), (4, True))
+        events = self.events()
+        self.assertEqual(events.count("! ABC-400: PR #100: conflict with origin/master in app.py; developer round 1"), 2)
+        self.assertNotIn("that pushed no change", events)
+
+    def test_merge_is_refused_while_the_hub_cannot_use_the_repos_file(self):
+        self.reach_done()
+        repos = self.home / "repos.json"
+        repos.write_text("{not json")
+        refusal = re.escape(f"{repos} can't be used, so the hub can't check PR #100 for a base migration it lacks: JSONDecodeError")
+        with self.assertRaisesRegex(self.hub.HubError, refusal):
+            self.merge()
+        self.assertEqual(self.read_gh()["merges"], [])
+        self.assertEqual(self.job()["state"], "done")
+
+    def test_the_repos_notice_and_a_rebase_notice_are_each_shown_once_while_both_hold(self):
+        job = self.reach_pr_open()
+        self.assertNotIn("repos_note", job["pr"])
+        repos = self.home / "repos.json"
+        repos.write_text("{not json")
+        (Path(self.repo) / "README.md").write_text("my own edit\n")
+        self.set_view("100", headRefOid=job["pushed_sha"], mergeStateStatus="BEHIND")
+        self.tick(3)
+        events = self.events()
+        self.assertEqual(events.count(f"! ABC-400: {repos} can't be used, so PR #100 gets no migration check: JSONDecodeError"), 1)
+        self.assertEqual(events.count("! ABC-400: cannot rebase PR #100 yet: uncommitted changes"), 1)
+        self.assertEqual(self.job()["errors"], 0)
+
+    def test_a_repos_file_the_hub_cannot_use_means_no_migration_check_and_one_notice_per_error(self):
+        job = self.reach_pr_open()
+        repos = self.home / "repos.json"
+        repos.write_text("{not json")
+        self.other_clone_commits("db/versions/002_add_owner.py", "revision = '002'\n")
+        self.green_view(job["pushed_sha"])
+        self.tick(2)
+        polled = self.job()
+        self.assertEqual((polled["state"], polled["errors"], polled["pushed_sha"]), ("ready", 0, job["pushed_sha"]))
+        notice = f"! ABC-400: {repos} can't be used, so PR #100 gets no migration check: "
+        self.assertEqual(self.events().count(f"{notice}JSONDecodeError"), 1)
+
+        repos.write_text(json.dumps({"acme/widgets": "db/versions"}))
+        self.tick(2)
+        polled = self.job()
+        self.assertEqual((polled["state"], polled["errors"], polled["pushed_sha"]), ("ready", 0, job["pushed_sha"]))
+        self.assertEqual(self.events().count(notice), 2)
+        self.assertIn(f'{notice}ValueError: the entry of acme/widgets must be an object like {{"migrations": "db/versions"}}', self.events())
+
+    def test_the_repos_file_matches_the_slug_without_regard_to_case(self):
+        job = self.reach_pr_open()
+        self.set_migrations(slug="Acme/Widgets")
+        self.other_clone_commits("db/versions/002_add_owner.py", "revision = '002'\n")
+        self.set_view("100", headRefOid=job["pushed_sha"], statusCheckRollup=[self.running_check()])
+        self.tick()
+        self.assertEqual(self.job()["pr"]["waiting_on"][1], "1 migration commit behind master; the hub rebases once the rest is settled")
 
     def other_clone_commits(self, name: str, content: str):
         other = self.root / "other"
+        shutil.rmtree(other, ignore_errors=True)
         run("git", "clone", "--quiet", str(self.origin), str(other))
+        (other / name).parent.mkdir(parents=True, exist_ok=True)
         (other / name).write_text(content)
         run("git", "add", "--all", cwd=other)
         run("git", "commit", "--quiet", "-m", f"master changes {name}", cwd=other)
@@ -1080,6 +1525,33 @@ class BlockTest(HubTest):
         self.assertIn("ABC-401  queued", status)
         self.assertIn("question: which?", status)
 
+    def test_status_names_the_job_that_holds_the_checkout_a_queued_job_or_a_pending_run_waits_for(self):
+        self.reach_pr_open()
+        self.script(developer=[{"result": {"status": "needs_decision", "questions": ["which?"]}}])
+        self.enqueue("fix/ABC-401: another change", self.make_plan("second.md"))
+        self.tick(2)
+        self.enqueue("fix/ABC-402: a third change", self.make_plan("third.md"))
+        settled = iso(datetime.now(timezone.utc) - timedelta(minutes=10))
+        comment = {"id": 21, "user": {"login": "sebastian", "type": "User"}, "body": "please also log it", "html_url": "u21", "created_at": settled}
+        self.update_gh(lambda state: state["api"].update({"repos/acme/widgets/issues/100/comments": [comment]}))
+        self.tick()
+        lines = self.control(self.hub.status_text).splitlines()
+        wait = f"    waits for the checkout of {self.repo}, held by ABC-401"
+        waiting = [lines[index - 1].split("  ")[:3] for index, line in enumerate(lines) if line == wait]
+        self.assertEqual(waiting, [["ABC-400", "developing", "next: developer"], ["ABC-402", "queued", "rounds: review 0, PR 0"]])
+
+    def test_status_names_the_job_whose_checkout_the_hubs_rebase_waits_for(self):
+        job = self.reach_pr_open()
+        self.script(developer=[{"result": {"status": "needs_decision", "questions": ["which?"]}}])
+        self.enqueue("fix/ABC-401: another change", self.make_plan("second.md"))
+        self.tick(2)
+        self.set_view("100", headRefOid=job["pushed_sha"], mergeStateStatus="BEHIND")
+        self.tick()
+        wait = f"the hub's rebase waits for the checkout of {self.repo}, held by ABC-401"
+        waiting = self.job()
+        self.assertEqual((waiting["pr"]["waiting_on"][0], waiting["pushed_sha"]), (wait, job["pushed_sha"]))
+        self.assertIn(f"    waiting on: {wait}; no checks reported yet; GitHub reports the branch behind; the hub rebases it", self.control(self.hub.status_text))
+
     def test_a_usage_limit_blocks_every_spoke_until_the_reset(self):
         envelope = {"type": "result", "subtype": "success", "is_error": True, "result": "You've hit your session limit · resets 7:50pm (Europe/Berlin)"}
         self.script(developer=[{"raw": json.dumps(envelope), "exit": 1}, {"result": {"status": "failed", "summary": "stop"}}])
@@ -1112,6 +1584,65 @@ class BlockTest(HubTest):
         self.assertEqual(len(self.calls()), 2)
         self.assertIn("`go ABC-400` resumes it", self.events())
 
+    def test_a_block_that_names_docker_while_docker_answers_is_not_a_docker_block(self):
+        self.hub.docker_answers = lambda: True
+        self.script(developer=[{"result": {"status": "blocked", "blocked_on": "the full suite still runs: `just test-docker-compose`"}}])
+        self.enqueue()
+        self.tick(2)
+        self.assertEqual(self.job()["hold"]["on"], "other")
+        self.tick(2)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn("`go ABC-400` resumes it", self.events())
+        self.assertEqual(self.hub.block_kind({"blocked_on": "connection reset while docker pulled the image"}), "network")
+
+    def test_a_docker_block_is_resumed_once_when_docker_answers_then_waits_for_go(self):
+        docker = {"up": False}
+        self.hub.docker_answers = lambda: docker["up"]
+        blocked = {"result": {"status": "blocked", "blocked_on": "Cannot connect to the Docker daemon (docker compose up)"}}
+        done = {"write": {"kept.py": "1\n"}, "commit": f"{TITLE}\n\n- done", "result": {"status": "done"}}
+        self.script(developer=[blocked, blocked, done], reviewer=[{"result": {"status": "failed", "summary": "stop"}}])
+        self.enqueue()
+        self.control(lambda state: state["jobs"]["ABC-400"].pop("docker_retried"))
+        self.tick(2)
+        self.assertEqual(self.job()["hold"]["on"], "docker")
+        self.assertIn("It resumes once when `docker info` answers.", self.events())
+        self.tick()
+        self.assertEqual(len(self.calls()), 1)
+
+        docker["up"] = True
+        self.tick()
+        self.assertEqual(len(self.calls()), 2)
+        docker["up"] = False
+        self.tick()
+        self.assertEqual(self.job()["hold"]["on"], "docker")
+        self.assertIn("`go ABC-400` resumes it", self.events())
+        docker["up"] = True
+        self.tick(2)
+        self.assertEqual(len(self.calls()), 2)
+
+        self.control(self.hub.go, "ABC-400")
+        self.tick(2)
+        job = self.job()
+        self.assertEqual([call["role"] for call in self.calls()], ["developer", "developer", "developer", "reviewer"])
+        self.assertEqual((job["state"], job["docker_retried"]), ("reviewing", False))
+
+    def test_requeue_gives_the_job_its_one_docker_resume_back(self):
+        docker = {"up": False}
+        self.hub.docker_answers = lambda: docker["up"]
+        blocked = {"result": {"status": "blocked", "blocked_on": "Cannot connect to the Docker daemon (docker compose up)"}}
+        self.script(developer=[blocked, blocked])
+        self.enqueue()
+        self.tick(2)
+        docker["up"] = True
+        self.tick()
+        docker["up"] = False
+        self.tick()
+        job = self.job()
+        self.assertEqual((job["hold"]["on"], job["docker_retried"], len(self.calls())), ("docker", True, 2))
+        self.control(lambda state: self.hub.requeue(state, self.hub.find_job(state, "ABC-400")))
+        job = self.job()
+        self.assertEqual((job["state"], job["hold"], job["docker_retried"]), ("queued", None, False))
+
     def test_a_spoke_past_its_timeout_is_stopped_and_go_resumes_it(self):
         self.hub.ROLES["developer"] = self.hub.ROLES["developer"]._replace(timeout_minutes=0)
         self.script(developer=[{"sleep": 30, "result": {"status": "done"}}, {"result": {"status": "failed", "summary": "stop"}}])
@@ -1122,6 +1653,7 @@ class BlockTest(HubTest):
         job = self.job()
         self.assertEqual(job["state"], "waiting_on_you")
         self.assertIn("no result after 0 minutes", job["waiting"]["reason"])
+        self.assertEqual([(entry["status"], entry["cost_usd"]) for entry in self.runs()], [("failed", None)])
         self.control(self.hub.go, "ABC-400")
         self.tick()
         first, resumed = self.calls()
@@ -1138,17 +1670,18 @@ class BlockTest(HubTest):
 
     def test_a_spoke_that_does_not_exit_after_its_result_is_stopped_and_its_result_used(self):
         self.hub.EXIT_GRACE_SECONDS = 0
-        self.script(developer=[{"hang": True, "result": {"status": "done", "summary": "built it"}}], documenter=[{"result": {"status": "failed", "summary": "stop"}}])
+        self.script(developer=[{"hang": True, "result": {"status": "done", "summary": "built it"}}], reviewer=[{"result": {"status": "failed", "summary": "stop"}}])
         self.enqueue()
         self.tick(wait=False)
         pid = self.job()["spoke"]["pid"]
         self.wait_for_transcript("structured_output")
         self.tick()
-        self.assertEqual(self.job()["state"], "documenting")
+        self.assertEqual(self.job()["state"], "reviewing")
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
         events = self.events()
-        self.assertIn("developer done after 0 min, $0.00: built it", events)
+        self.assertIn("developer done after 0 min, cost unknown: built it", events)
+        self.assertEqual([(entry["status"], entry["cost_usd"]) for entry in self.runs()], [("done", None)])
         self.assertIn("the developer returned its result but did not exit; the hub stopped it and took the result from its session transcript", events)
 
     def test_a_result_from_an_earlier_run_of_the_session_does_not_end_a_resumed_run(self):
@@ -1193,6 +1726,25 @@ class ControlTest(HubTest):
         with self.assertRaisesRegex(self.hub.HubError, "not paused"):
             self.control(self.hub.go, None)
 
+    def poll_then_tick_twice(self):
+        self.control(lambda state: state.update(last_github_poll=0))
+        self.tick(3)
+
+    def test_three_failed_polls_in_a_row_give_the_hub_error_notice_though_ticks_without_a_poll_come_between(self):
+        self.reach_pr_open()
+        self.hub.GITHUB_POLL_SECONDS = 3600
+        pull = self.read_gh()["prs"]["100"]
+        self.update_gh(lambda state: state["prs"].clear())
+        for failed_polls in (1, 2, 3):
+            self.poll_then_tick_twice()
+            self.assertEqual(self.job()["errors"], failed_polls)
+        notice = "! ABC-400: hub error 3 times in a row, still trying: poll_pr: "
+        self.assertEqual(self.events().count(notice), 1)
+
+        self.update_gh(lambda state: state["prs"].update({"100": pull}))
+        self.poll_then_tick_twice()
+        self.assertEqual((self.job()["errors"], self.events().count(notice)), (0, 1))
+
     def test_stopping_the_hub_interrupts_a_running_spoke_and_requeue_starts_it_over(self):
         self.script(developer=[{"sleep": 30, "result": {"status": "done"}}])
         self.enqueue()
@@ -1206,6 +1758,9 @@ class ControlTest(HubTest):
         self.assertEqual(job["state"], "waiting_on_you")
         self.assertTrue(job["waiting"]["next_run"]["resume"])
         self.assertIn("interrupted spokes: ABC-400", self.events())
+        recorded = [(entry["seq"], entry["role"], entry["status"], entry["summary"], entry["cost_usd"]) for entry in self.runs()]
+        self.assertEqual(recorded, [(1, "developer", "interrupted", "stopped by SIGHUP", None)])
+        self.assertEqual(job["cost_usd"], 0)
         self.control(lambda state: self.hub.requeue(state, self.hub.find_job(state, "ABC-400")))
         job = self.job()
         self.assertEqual((job["state"], job["waiting"], job["rounds"]), ("queued", None, {"review": 0, "pr": 0}))
@@ -1399,6 +1954,12 @@ class BoardTest(HubTest):
         self.assertIn("<title>(1) Agent hub</title>", page)
         self.assertIn("<h3>Needs you · 1</h3>", page)
         self.assertIn('Fix it, then type <code class="cmd" tabindex="0" title="Click to copy">go ABC-400</code>', page)
+        self.control(lambda state: self.hub.find_job(state, "ABC-400").update(hold=dict(hold, on="docker")))
+        page = self.page()
+        self.assertIn("<title>Agent hub</title>", page)
+        self.assertIn("<p>It resumes once when `docker info` answers.</p>", page)
+        self.control(lambda state: self.hub.find_job(state, "ABC-400").update(docker_retried=True))
+        self.assertIn("<title>(1) Agent hub</title>", self.page())
 
     def test_a_job_waiting_on_the_user_shows_the_commands_that_move_it(self):
         self.enqueue()
@@ -1475,7 +2036,7 @@ class BoardTest(HubTest):
         self.set_view("100", headRefOid=job["pushed_sha"], statusCheckRollup=[green])
         self.tick_until(lambda job: job["state"] == "ready")
         page = self.page()
-        self.assertIn("<span>Awaiting approval</span></p><p>Green build, no open review thread, branch updated. It waits for an approval; it cannot merge before that.</p>", page)
+        self.assertIn("<span>Awaiting approval</span></p><p>Green build, no open review thread, no conflict, no base migration missing. It waits for an approval; it cannot merge before that.</p>", page)
         self.assertEqual((self.step(page, "Ready"), self.step(page, "Done")), (("current approval", ""), ("todo", "")))
         self.assertIn("<title>Agent hub</title>", page)
         self.assertNotIn("merge ABC-400", self.body(page))
@@ -1531,7 +2092,7 @@ class BoardTest(HubTest):
         self.enqueue()
         self.tick_until(lambda job: job["state"] == "pr_open")
         report.unlink()
-        kept = self.home / "runs" / "ABC-400" / "03-review.md"
+        kept = self.home / "runs" / "ABC-400" / "02-review.md"
         self.assertTrue(kept.is_file())
         self.assertIn(f"ABC-400: review report: {kept}", self.events())
         page = self.page()
@@ -1550,13 +2111,13 @@ class BoardTest(HubTest):
         stages = re.findall(event, self.page(job="ABC-400", tab="events"))
         self.assertGreater(len(stages), 5)
         self.assertEqual([stage for _, stage, _ in stages[:4]], ["queued", "queued", "queued", "developer"])
-        self.assertEqual(stages[-2:], [("event", "reviewer", "review report"), ("notice", "pr", "opened PR #10")])
+        self.assertEqual(stages[-2:], [("event", "documenter", "documenter do"), ("notice", "pr", "opened PR #10")])
         reviewer = re.findall(event, self.page(job="ABC-400", tab="events", stage="reviewer"))
         self.assertEqual({stage for _, stage, _ in reviewer}, {"reviewer"})
         self.assertLess(len(reviewer), len(stages))
         runs = self.page(job="ABC-400", tab="runs")
-        self.assertIn("Time worked: Develop 0 min · Document 0 min · Review 0 min", runs)
-        self.assertEqual(re.findall(r'<td class="mono">(\d+)</td><td>(\w+)</td>', runs), [("1", "developer"), ("2", "documenter"), ("3", "reviewer")])
+        self.assertIn("Time worked: Develop 0 min · Review 0 min · Document 0 min", runs)
+        self.assertEqual(re.findall(r'<td class="mono">(\d+)</td><td>(\w+)</td>', runs), [("1", "developer"), ("2", "reviewer"), ("3", "documenter")])
         self.assertRegex(runs, r'done<br><span class="small">[^<]*</span></td><td><a href="/entry/\d+" target="_blank">result</a>')
         self.assertNotIn("$", self.body(runs))
         review = self.page(job="ABC-400", tab="review")
@@ -1566,6 +2127,16 @@ class BoardTest(HubTest):
         shown = self.board.BoardHandler.render(self.board.urllib.parse.urlsplit("/report/ABC-400"))
         self.assertIn("<li><strong>Must fix:</strong> guard empty entries</li>", shown)
         self.assertIsNone(self.board.BoardHandler.render(self.board.urllib.parse.urlsplit("/report/ABC-999")))
+
+    def test_the_runs_tab_lists_an_interrupted_run_whose_cost_is_unknown(self):
+        self.script(developer=[{"sleep": 30, "result": {"status": "done"}}])
+        self.enqueue()
+        self.tick(wait=False)
+        self.hub.shut_down("stopped by SIGTERM")
+        runs = self.page(job="ABC-400", tab="runs")
+        self.assertRegex(runs, r'<td class="mono">1</td><td>developer</td><td>—</td>.*?<td>interrupted<br><span class="small">stopped by SIGTERM</span></td>')
+        self.assertIn("Time worked: Develop 0 min", runs)
+        self.assertEqual([row["title"] for row in self.board.search(self.history, "SIGTERM") if row["kind"] == "run"], ["ABC-400 developer: interrupted"])
 
     def test_a_job_developing_again_after_its_pr_stays_on_the_pr_step_and_shows_the_round(self):
         self.reach_pr_open()
@@ -1579,7 +2150,7 @@ class BoardTest(HubTest):
         self.assertEqual((self.step(page, "Review"), self.step(page, "PR")), (("done", "0 min"), ("current attention", "")))
         self.assertIn(
             '<div class="round"><p><strong>Fixing PR feedback, round 1</strong> · 1 new review comment(s)</p><div class="roundsteps">'
-            '<span class="current">Develop</span><span class="todo">Document</span><span class="todo">Review</span><span class="todo">Push</span></div></div>',
+            '<span class="current">Develop</span><span class="todo">Document</span><span class="todo">Push</span></div></div>',
             page,
         )
         self.assertIn("· 1 PR fix round · branch", page)
@@ -1588,15 +2159,28 @@ class BoardTest(HubTest):
         fix = {"claim": "empty list crashes", "location": "app.py:1", "evidence": "failed", "fix": "guard it"}
         self.script(
             developer=[{"write": {"a.py": "1\n"}, "commit": f"{TITLE}\n\n- a", "result": {"status": "done"}}, {"result": {"status": "needs_decision", "questions": ["1. How?"]}}],
-            documenter=[{"result": {"status": "done"}}],
             reviewer=[{"result": {"status": "needs_fix", "fix_requests": [fix]}}],
         )
         self.enqueue()
         self.tick_until(lambda job: job["hold"] is not None)
         page = self.page()
-        self.assertEqual(self.step(page, "Review"), ("current attention", "0 min"))
+        self.assertEqual((self.step(page, "Review"), self.step(page, "Document")), (("current attention", "0 min"), ("todo", "")))
+        self.assertLess(page.index('data-stage="reviewer"'), page.index('data-stage="documenter"'))
         self.assertIn("<strong>Fixing review findings, round 1</strong> · the reviewer asked for fixes", page)
-        self.assertIn('<span class="current">Develop</span><span class="todo">Document</span><span class="todo">Review again</span>', page)
+        self.assertIn('<div class="roundsteps"><span class="current">Develop</span><span class="todo">Review again</span></div>', page)
+
+    def test_a_job_the_reviewer_passed_after_a_fix_round_stands_on_the_document_step(self):
+        fix = {"claim": "empty list crashes", "location": "app.py:1", "evidence": "failed", "fix": "guard it"}
+        self.script(
+            developer=[{"write": {f"f{n}.py": "1\n"}, "commit": f"{TITLE}\n\n- change {n}", "result": {"status": "done"}} for n in range(2)],
+            reviewer=[{"result": {"status": "needs_fix", "fix_requests": [fix]}}, {"result": {"status": "done"}}],
+            documenter=[{"result": {"status": "needs_decision", "questions": ["1. Supersede ADR-0005?"]}}],
+        )
+        self.enqueue()
+        self.tick_until(lambda job: job["hold"] is not None)
+        page = self.page()
+        self.assertEqual((self.step(page, "Review"), self.step(page, "Document")), (("done", "0 min"), ("current attention", "0 min")))
+        self.assertNotIn('<div class="round">', page)
 
     def test_a_search_match_opens_its_whole_text(self):
         self.reach_pr_open()

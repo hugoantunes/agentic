@@ -72,7 +72,7 @@ The hub puts `tldr` on top of the PR description and on its board. A reader who 
 
 When the hub resumes this session with the user's answer, the answer is already under the plan's `## Decisions`. Then:
 - If the answer replaces the ADR's decision, write the superseding ADR.
-- If the answer says the code must change, change no docs and end with `done`. First undo each uncommitted docs edit the answer makes wrong: `git restore <path>`, or delete a file you created. The hub parks a job whose spoke ends with `done` on a tree with uncommitted changes. The reviewer checks the code against `## Decisions` next.
+- If the answer says the code must change, change no docs and end with `needs_fix`. First undo each uncommitted docs edit the answer makes wrong: `git restore <path>`, or delete a file you created. The hub parks a job whose spoke ends with `needs_fix` on a tree with uncommitted changes. Put each code change the answer requires in `fix_requests`. The hub sends them to the developer, and a new documenter run follows the changed code.
 
 ## Commit
 
@@ -91,6 +91,11 @@ Fill the JSON schema. Leave a field empty (`[]` or `""`) when it doesn't apply.
   - `evidence`: what contradicts it, as `path:line`.
   - `options`: 2 to 4. `label` names the choice in words, never a letter. `effect` says what you will do and what changes.
   - `recommended`: the label of the option you would pick.
+- `needs_fix`: only after a decision, when the user's answer says the code must change. You changed no docs and left nothing uncommitted. `fix_requests` holds one item per code change:
+  - `claim`: what the code must do, as the decision states it.
+  - `location`: where the code does otherwise, as `path:line`.
+  - `evidence`: the decision's line under the plan's `## Decisions`, and what the code does now.
+  - `fix`: the change to make.
 - `blocked`: something outside the work stops you, such as `adr` missing. `blocked_on` names it and the command that showed it.
 - `failed`: the start check failed.
 - `tldr`: as `## TL;DR` says, on `done`. On any other status, leave its three fields `""`.

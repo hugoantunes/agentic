@@ -1,7 +1,7 @@
 {
   "type": "object",
   "properties": {
-    "status": {"type": "string", "enum": ["done", "needs_decision", "blocked", "failed"]},
+    "status": {"type": "string", "enum": ["done", "needs_fix", "needs_decision", "blocked", "failed"]},
     "summary": {"type": "string"},
     "questions": {
       "type": "array",
@@ -23,6 +23,19 @@
         "required": ["question", "evidence", "options", "recommended"]
       }
     },
+    "fix_requests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "claim": {"type": "string"},
+          "location": {"type": "string"},
+          "evidence": {"type": "string"},
+          "fix": {"type": "string"}
+        },
+        "required": ["claim", "location", "evidence", "fix"]
+      }
+    },
     "blocked_on": {"type": "string"},
     "files": {"type": "array", "items": {"type": "string"}},
     "commits": {"type": "array", "items": {"type": "string"}},
@@ -33,5 +46,5 @@
       "required": ["motivation", "fix", "diagram"]
     }
   },
-  "required": ["status", "summary", "questions", "blocked_on", "files", "commits", "adrs_read", "tldr"]
+  "required": ["status", "summary", "questions", "fix_requests", "blocked_on", "files", "commits", "adrs_read", "tldr"]
 }
