@@ -37,6 +37,10 @@ Applies to documents I ask you to write: plans, PRDs, runbooks, ticket and PR de
 - Max ~20 words per instruction, 25 per descriptive sentence.
 - For readers outside engineering (e.g. release notes for product/sales), define each technical term at first use in under 10 words.
 
+# Plans
+
+Before writing a plan in plan mode, read `~/.claude/hub/prompts/plan-format.md` and follow it. `/handoff` refuses a plan without `## Tests`, `## Decisions` and `## Out of scope` as their own sections. Leave out branch, commit, push and PR steps: the hub does them.
+
 # Code review
 
 Only write a review comment if it demands an action, flags a real risk, or poses a decision I must make. Omit notes that conclude the code is fine ("that's the right call", "well-tested", "good"), only restate what the diff did, raise a concern and resolve it in the same sentence, or exist to signal you understood the change. If a note can't end in a request, a question, or a concrete failure mode worth watching, don't write it.
