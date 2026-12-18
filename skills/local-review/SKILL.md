@@ -4,7 +4,7 @@ description: Review local, not-yet-pushed changes the way pr-review reviews a PR
 argument-hint: "[low|medium|high|xhigh|max|auto] [path] [--branch] [--since <rev>] [--no-tests] [--plan <file>] [--headless]"
 disable-model-invocation: true
 effort: high
-allowed-tools: Skill, Read, Edit, Write, Grep, Glob, AskUserQuestion, Bash(kubectl config *), Bash(kubectl --context * get *), Bash(kubectl --context * describe *), Bash(kubectl --context * logs *), Bash(git diff *), Bash(git status *), Bash(git log *), Bash(git show *), Bash(git blame *), Bash(git rev-parse *), Bash(git grep *), Bash(git ls-files *), Bash(gh search code *), Bash(gh issue view *), Bash(python3 -I ${CLAUDE_SKILL_DIR}/scripts/local_review.py *)
+allowed-tools: Skill, Read, Edit, Write, Grep, Glob, AskUserQuestion, Bash(kubectl config get-contexts *), Bash(kubectl get *), Bash(kubectl describe *), Bash(kubectl logs *), Bash(git diff *), Bash(git status *), Bash(git log *), Bash(git show *), Bash(git blame *), Bash(git rev-parse *), Bash(git grep *), Bash(git ls-files *), Bash(gh search code *), Bash(gh issue view *), Bash(python3 -I ${CLAUDE_SKILL_DIR}/scripts/local_review.py *)
 ---
 
 # Local review
@@ -41,9 +41,9 @@ the project's own gates and tests. The working tree is the only output: the user
   installs, container runtime or OS setting changes, or deploys. A gate that needs a remote
   environment is "not run" with the reason.
 - **Remote environments are read-only evidence.** To settle a finding, read the deployed
-  reality: `kubectl --context <ctx> get|describe|logs` for config, env vars, images, jobs and
-  errors; read-only database queries; the project's observability tool for logs, traces and
-  error rates; HTTP GETs. Find contexts and namespaces in the project's docs, your memory of it,
+  reality: `kubectl get|describe|logs <args> --context <ctx>` (subcommand first, so the allow
+  rules match) for config, env vars, images, jobs and errors; read-only database queries; the
+  project's observability tool for logs, traces and error rates; HTTP GETs. Find contexts and namespaces in the project's docs, your memory of it,
   or `kubectl config get-contexts`. Start with staging; read production when the finding is
   about production data or config. Never mutate: no `kubectl
   apply|delete|patch|scale|rollout|edit`, no database writes, no queue publishes, no deploys.

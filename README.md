@@ -99,8 +99,13 @@ My global setup, in [`settings/`](settings). Optional; the plugin doesn't load i
 
 - `CLAUDE.md`: response style, accuracy, code review, code style and shell rules. Copy to
   `~/.claude/CLAUDE.md`.
-- `settings.json`: auto permission mode, a read-only allowlist, auto-mode rules, effort and UI
-  preferences. Merge into `~/.claude/settings.json`.
+- `settings.json`: auto permission mode, an allowlist of read commands, auto-mode rules, effort
+  and UI preferences. Merge into `~/.claude/settings.json`.
+  - Some allowed commands have flags that run a program or write a file: `git grep -O`,
+    `git fetch --upload-pack`, `git diff|log|show --output` and `tar --use-compress-program`.
+    Deny rules block these flags as written.
+  - Git also accepts abbreviated long options, such as `--upload` for `--upload-pack`. The deny
+    rules don't catch those, so the allowlist is not a read-only boundary.
 
 ## Agent hub
 

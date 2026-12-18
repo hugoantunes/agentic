@@ -87,6 +87,22 @@
       "mcp__claude_ai_Slack__slack_search_public_and_private",
       "mcp__claude_ai_Claude_Docs__guide",
       "mcp__claude_ai_Claude_Docs__read"
+    ],
+    "deny": [
+      "Bash(git grep -O*)",
+      "Bash(git grep * -O*)",
+      "Bash(git grep --open-files-in-pager*)",
+      "Bash(git grep * --open-files-in-pager*)",
+      "Bash(git fetch --upload-pack*)",
+      "Bash(git fetch * --upload-pack*)",
+      "Bash(git diff --output*)",
+      "Bash(git diff * --output*)",
+      "Bash(git log --output*)",
+      "Bash(git log * --output*)",
+      "Bash(git show --output*)",
+      "Bash(git show * --output*)",
+      "Bash(tar tf * --use-compress-program*)",
+      "Bash(tar tf * -I*)"
     ]
   },
   "autoMode": {
