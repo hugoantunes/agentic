@@ -160,6 +160,9 @@ when you type `merge <id>`.
 The hub and the board keep their data in `~/.claude/hub`. Don't delete `reviews.jsonl` there. It
 holds the only copy of a review's conclusion once Claude Code has deleted the review's transcript.
 
+The board shows only the reviews that ran in `~/projects`. To see review-watch's reviews there, start
+review-watch from `~/projects`, or give it `--workdir ~/projects`.
+
 ### Set up the hub
 
 The hub needs `gh`, the `claude` CLI and Python 3.9; it uses the standard library only. From a

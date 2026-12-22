@@ -71,9 +71,9 @@ STARTED = time.time()
 HUB_CODE = Path(hub.__file__).resolve()
 BOARD_CODE = (Path(__file__).resolve(), HUB_CODE)
 STOP_SECONDS = 5
-REVIEW_WATCH_HOME = Path(os.environ.get("HUB_REVIEW_WATCH_HOME") or Path.home() / ".claude/review-watch")
+REVIEW_WATCH_HOME = Path(os.environ.get("HUB_REVIEW_WATCH_HOME") or hub.REVIEW_WATCH_PID.parent)
 REVIEW_SESSIONS = hub.CLAUDE_PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", str(Path.home() / "projects"))
-REVIEW_COMMAND = "<command-name>/review</command-name>"
+REVIEW_COMMAND = re.compile(r"<command-name>/(?:review|(?:[\w-]+:)?pr-review)</command-name>")
 COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>")
 PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 EVENT_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ([!-]) ([^:]+): (.*)$")
@@ -204,7 +204,7 @@ def read_transcript(path: Path) -> dict:
         record = hub.session_output(line)
         if not started and record.get("timestamp"):
             started = hub.iso_epoch(record["timestamp"])
-        if not arguments and REVIEW_COMMAND in line:
+        if not arguments and REVIEW_COMMAND.search(line):
             found = COMMAND_ARGS.search(line)
             arguments = found.group(1) if found else ""
         text = hub.record_text(record)
@@ -233,7 +233,7 @@ def index_spoke_sessions(connection: sqlite3.Connection, runs: list, state: dict
 def is_review_session(path: Path) -> bool:
     with path.open(errors="replace") as transcript:
         for number, line in enumerate(transcript):
-            if REVIEW_COMMAND in line:
+            if REVIEW_COMMAND.search(line):
                 return True
             if number >= REVIEW_HEAD_LINES:
                 return False
@@ -292,7 +292,7 @@ def restore_reviews(connection: sqlite3.Connection, kept: dict) -> None:
 
 
 def index_reviews(connection: sqlite3.Connection) -> None:
-    """Index the sessions that ran /review, as review-watch does, from the transcripts of its working folder.
+    """Index the sessions that ran /review or /pr-review, as review-watch does, from the transcripts of its working folder.
 
     reviews.jsonl keeps each review's conclusion, because Claude Code deletes the transcript after some weeks.
     """

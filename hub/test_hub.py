@@ -1553,16 +1553,23 @@ class BoardTest(HubTest):
         """The page without its stylesheet and script."""
         return page.split("<script>")[0].split("</style>")[1]
 
-    def write_review(self, number: int, text: str, **marks):
+    def write_review(self, number: int, text: str, command_name: str = "review", **marks):
         folder = self.board.REVIEW_SESSIONS
         folder.mkdir(parents=True, exist_ok=True)
         moment = iso(datetime.now(timezone.utc))
-        command = f"<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>xhigh https://github.com/acme/widgets/pull/{number} --approve --notify</command-args>"
+        command = f"<command-message>{command_name}</command-message>\n<command-name>/{command_name}</command-name>\n<command-args>xhigh https://github.com/acme/widgets/pull/{number} --approve --notify</command-args>"
         records = [
             {"type": "user", "timestamp": moment, "message": {"role": "user", "content": command}},
             {"type": "assistant", "timestamp": moment, "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}, **marks},
         ]
         (folder / f"review-{number}.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    def test_a_review_shows_whether_the_poller_was_installed_as_a_plugin_or_copied(self):
+        self.write_review(7, "Approved.", command_name="pr-review")
+        self.write_review(8, "Approved.", command_name="agentic:pr-review")
+        self.write_review(9, "Approved.", command_name="agentic:local-review")
+        self.board.index_all(self.history)
+        self.assertEqual({row["ref"] for row in self.board.reviews_since(self.history, 0)}, {"acme/widgets#7", "acme/widgets#8"})
 
     def test_a_queued_job_shows_its_stages_history_and_plan_without_costs(self):
         self.enqueue()
