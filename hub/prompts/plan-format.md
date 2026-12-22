@@ -16,7 +16,8 @@ a plan only after its plan check: `/scope` runs it, and `/handoff` runs it when 
   part; `null` clears it too". The agents never reopen an item.
 - `## Out of scope`: what this change must not touch. Write `None.` when there is nothing.
 - `## Implementation`: one subsection per file or step, with the change to make. Line numbers
-  are hints, because code moves.
+  are hints, because code moves. For each new function, class or dependency, name the existing
+  code it reuses as `path:line`, or write that none exists.
 - `## Tests`: a numbered list, one behavior per item. Each item gives:
   - the test file, and the test name when it matters;
   - what the test asserts, with exact values (status code, message, arguments);
@@ -29,5 +30,13 @@ a plan only after its plan check: `/scope` runs it, and `/handoff` runs it when 
   cases: empty values, `null`, legacy data, and what stays as it is today.
 - Check each planned change against the existing tests of that code. If a planned change
   contradicts an existing test, the plan says which one changes.
+- Plan the smallest complete change. For each piece of new code, take the first option that
+  fully works:
+  1. If nobody asked for it, leave it out and list it under `## Out of scope`.
+  2. If the codebase has a helper or pattern for it, use that.
+  3. If the standard library does it, use that.
+  4. If an installed dependency does it, use that. Never add a dependency for a few lines.
+  5. Otherwise, plan the minimum code that works.
+- Don't plan an abstraction, wrapper, option or config nobody asked for.
 - Leave out branch, commit, push and pull request steps: the hub does those.
 - Leave out the YAML header: `/handoff` writes it.

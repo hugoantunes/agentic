@@ -53,6 +53,18 @@ Don't declare code "correct" or "ship it" off a partial or piecemeal check — a
 - NEVER add inline comments. If code needs an inline comment to be understood, make the code clearer instead (better names, extracted function, docstring).
 - Follow the Zen of Python (PEP 20) as closely as possible: explicit over implicit, simple over complex, readable, flat over nested.
 
+# Smallest complete change
+
+Before writing new code, take the first option that fully works:
+
+1. If nobody asked for it, don't build it. Name it in one line.
+2. If the codebase has a helper or pattern for it, use that.
+3. If the standard library does it, use that.
+4. If an installed dependency does it, use that. Never add a dependency for a few lines.
+5. Otherwise, write the minimum code that works.
+
+Don't add an abstraction, wrapper, option or config nobody asked for.
+
 # Commit messages
 
 When asked to give a commit message, keep it concise:
