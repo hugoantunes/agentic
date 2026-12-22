@@ -139,6 +139,7 @@ REBASE_STATES = frozenset({"BEHIND", "DIRTY"})
 MERGE_STATE_UNKNOWN = "UNKNOWN"
 MERGEABLE_STATES = frozenset({"CLEAN", "HAS_HOOKS", "UNSTABLE"})
 MERGE_STATE_WAIT = "GitHub has not computed the merge state yet"
+NO_APPROVAL, CHANGES_REQUESTED = "no approval yet", "a reviewer requested changes"
 FAILED_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"})
 PASSED_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 STOPWORDS = frozenset("a an and at by for from in is it of on or the to when with".split())
@@ -1439,8 +1440,9 @@ def annotation_items(job: dict, check: dict) -> list:
 
     The key holds the service, the file, the title and a repeat count but not the line, so an
     annotation keeps its key when a commit moves its line. The repeat count shifts when an earlier
-    repeat goes away, so a user's exception uses the identity instead: the same fields with the
-    link from the service's message.
+    repeat goes away, so a user's exception uses the identity instead: the service, the file, the
+    title and the link from the service's message. Without a link the identity is empty, and no
+    exception can cover the annotation.
     """
     app = check["app"]["slug"]
     items, repeats = [], {}
@@ -1452,7 +1454,7 @@ def annotation_items(job: dict, check: dict) -> list:
         repeats[base] = repeats.get(base, 0) + 1
         link = LINK.search(message)
         items.append({
-            "key": f"{base}#{repeats[base]}", "identity": f"{base}@{link[0] if link else ''}", "author": app, "author_type": "Bot", "url": annotation_link(note),
+            "key": f"{base}#{repeats[base]}", "identity": f"{base}@{link[0]}" if link else "", "author": app, "author_type": "Bot", "url": annotation_link(note),
             "location": f"{note.get('path')}:{note.get('start_line') or '?'}",
             "body": "\n\n".join(filter(None, (title, message, note.get("raw_details")))), "at": check.get("completed_at") or "",
         })
@@ -1470,10 +1472,10 @@ def failed_check_item(check: dict, head: str) -> dict:
     }
 
 
-def without_shared_identities(items: list) -> list:
-    """The items, with an empty identity for each annotation that shares its identity or its link with another, so no exception can cover it."""
-    counts = Counter(value for item in items if is_annotation(item) for value in (item["identity"], item["url"]))
-    return [{**item, "identity": ""} if is_annotation(item) and max(counts[item["identity"]], counts[item["url"]]) > 1 else item for item in items]
+def without_shared_links(items: list) -> list:
+    """The items, with an empty identity for each annotation that shares its link with another, so no exception can cover it."""
+    counts = Counter(item["url"] for item in items if is_annotation(item))
+    return [{**item, "identity": ""} if is_annotation(item) and counts[item["url"]] > 1 else item for item in items]
 
 
 def service_findings(job: dict, head: str) -> list:
@@ -1484,7 +1486,7 @@ def service_findings(job: dict, head: str) -> list:
             items.append(failed_check_item(check, head))
         if (check.get("output") or {}).get("annotations_count"):
             items += annotation_items(job, check)
-    return without_shared_identities(items)
+    return without_shared_links(items)
 
 
 def open_annotations(job: dict, findings: list) -> list:
@@ -1549,7 +1551,7 @@ def answer_comments(job: dict) -> None:
     for url in [url for url, entry in pending.items() if "annotation" in entry]:
         entry = pending.pop(url)
         if entry.get("allowed") and not entry["annotation"]:
-            event(job["id"], f"check annotation at {entry['location']} still blocks PR #{pr['number']}: the hub can't tell it from another annotation; fix it, or resolve it in the service", notice=True)
+            event(job["id"], f"check annotation at {entry['location']} still blocks PR #{pr['number']}: it has no link of its own, so the hub can't tell it from another annotation; fix it, or resolve it in the service", notice=True)
         elif entry.get("allowed"):
             pr["allowed"][entry["annotation"]] = entry["body"]
             event(job["id"], f"check annotation at {entry['location']} left as is on PR #{pr['number']}, as you decided: {entry['body']}", notice=True)
@@ -1744,7 +1746,12 @@ def approval_gap(view: dict) -> str:
     decision = view.get("reviewDecision")
     if decision == "APPROVED":
         return ""
-    return "a reviewer requested changes" if decision == "CHANGES_REQUESTED" else "no approval yet"
+    return CHANGES_REQUESTED if decision == "CHANGES_REQUESTED" else NO_APPROVAL
+
+
+def lacks_approval(job: dict) -> bool:
+    """Whether the last poll found the PR without an approval; a Ready PR that has one waits on GitHub's merge state."""
+    return any(wait in (NO_APPROVAL, CHANGES_REQUESTED) for wait in job["pr"].get("waiting_on") or [])
 
 
 def rebase_report(view: dict) -> str:
@@ -1775,7 +1782,7 @@ def waiting_on(job: dict, view: dict, gaps: list, lacking: int) -> list:
         waits.append(f"{migration_gap(job, lacking)}, and the branch adds a migration; the developer reorders the branch's migration once the rest is settled")
     elif lacking:
         waits.append(f"{migration_gap(job, lacking)}; the hub rebases once the rest is settled")
-    return waits + list(filter(None, [approval_gap(view)]))
+    return waits + list(filter(None, [approval_gap(view) or (not waits and merge_state_gap(view))]))
 
 
 def set_pr_stage(job: dict, target: str, head: str, reason: str = "") -> None:
@@ -1797,7 +1804,7 @@ def set_pr_stage(job: dict, target: str, head: str, reason: str = "") -> None:
     elif previous == DONE:
         event(job["id"], f"PR #{pr['number']} is no longer ready to merge: {reason}", notice=True)
     else:
-        text = "its build is green, no review thread or check annotation is open, it has no conflict and it lacks no base migration; it waits for an approval"
+        text = "its build is green, no review thread or check annotation is open, it has no conflict and it lacks no base migration; it can't merge yet: " + reason
         event(job["id"], f"ready: PR #{pr['number']} at {head[:12]}: {text}", notice=True)
 
 
@@ -1833,7 +1840,7 @@ def bring_base_in(state: dict, job: dict, head: str, lacking: int) -> None:
 
 
 def update_readiness(state: dict, job: dict, view: dict, gaps: list, lacking: int) -> None:
-    """Ready: a green build, no open review thread or check annotation, no conflict and no base migration that the head lacks. Done: Ready and approved.
+    """Ready: a green build, no open review thread or check annotation, no conflict and no base migration that the head lacks. Done: Ready, approved and in a merge state that `merge` accepts.
 
     GitHub's report of a conflict starts a rebase earlier in the poll. While GitHub has not computed
     the merge state, the PR can still have a conflict, and the next poll has the state. With nothing
@@ -1849,7 +1856,8 @@ def update_readiness(state: dict, job: dict, view: dict, gaps: list, lacking: in
         return
     if view.get("mergeStateStatus") == MERGE_STATE_UNKNOWN:
         return
-    set_pr_stage(job, READY if approval_gap(view) else DONE, head, approval_gap(view))
+    gap = approval_gap(view) or merge_state_gap(view)
+    set_pr_stage(job, READY if gap else DONE, head, gap)
 
 
 def finish(state: dict, job: dict, text: str) -> None:
@@ -2202,12 +2210,17 @@ def record_decision(plan: Path, decided: list) -> None:
     plan.write_text(updated + ("\n" + tail if tail else ""))
 
 
+def names_url(text: str, url: str) -> bool:
+    """Whether the text holds the whole URL, not only as the start of a longer one; punctuation can follow it."""
+    return re.search(re.escape(url) + r"""(?![^\s)>\]`'"]*[\w/])""", text) is not None
+
+
 def note_decided_annotations(job: dict, questions: str) -> None:
     """Mark each pending check annotation the answered questions name by its URL: a reply to it from now on can leave it as is."""
     if not job["pr"]:
         return
     for url, entry in pr_record(job)["pending_replies"].items():
-        if "annotation" in entry and url in questions:
+        if "annotation" in entry and names_url(questions, url):
             entry["decided"] = True
 
 
@@ -2525,7 +2538,7 @@ def job_badge(job: dict) -> str:
     elif job["state"] == DONE:
         text = f"ready to merge: merge {job['id']}"
     elif job["state"] == READY:
-        text = f"ready, PR #{pr['number']} needs an approval"
+        text = f"ready, PR #{pr['number']} " + ("needs an approval" if lacks_approval(job) else "can't merge yet")
     elif pr:
         text = f"PR #{pr['number']} open"
     elif job["next_run"]:

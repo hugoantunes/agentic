@@ -814,10 +814,18 @@ class PullRequestTest(HubTest):
         self.assertEqual(open_locations(job, findings(other)), ["app.py:9"])
         self.assertEqual(open_locations(job, findings({**kept, "start_line": 5})), [])
 
-        unlinked = [{**note, "message": "No link."} for note in (kept, other)]
-        self.assertEqual([item["identity"] for item in findings(*unlinked)], ["", ""])
+        self.assertEqual(findings({**kept, "message": "No link."})[0]["identity"], "")
         same_link = self.annotation(9, "Another title.", "AX1")
         self.assertEqual([item["identity"] for item in findings(kept, same_link)], ["", ""])
+
+    def test_a_decision_covers_only_the_annotation_whose_whole_url_the_question_names(self):
+        first, twelfth = "https://svc.example/issues/1", "https://svc.example/issues/12"
+        for question, decided in ((f"Leave {twelfth} as is?", [twelfth]), (f"Leave {first}? Or `{twelfth}`.", [first, twelfth]), (f"Leave {first}/details?", [])):
+            with self.subTest(question):
+                pending = {url: {"annotation": url} for url in (first, twelfth)}
+                with mock.patch.object(self.hub, "pr_record", return_value={"pending_replies": pending}):
+                    self.hub.note_decided_annotations({"pr": {"number": 100}}, question)
+                self.assertEqual([url for url, entry in pending.items() if entry.get("decided")], decided)
 
     def green_check(self) -> dict:
         return {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/acme/widgets/actions/runs/7/job/1"}
@@ -1751,6 +1759,22 @@ class BoardTest(HubTest):
         self.assertIn("history index: reviews: ValueError: reviews.jsonl line 2 is not a review record", self.board.alerts_region(self.hub.load_state()))
         self.assertEqual(kept.read_text().splitlines()[1], "not a record")
 
+    def test_an_approved_pr_that_github_blocks_stays_ready_and_shows_the_reason_until_it_can_merge(self):
+        view = {"headRefOid": self.reach_pr_open()["pushed_sha"], "reviewDecision": "APPROVED",
+                "statusCheckRollup": [{"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
+        self.set_view("100", **view, mergeStateStatus="BLOCKED")
+        self.tick()
+        job, page = self.job(), self.page()
+        self.assertEqual((job["state"], job["pr"]["waiting_on"]), ("ready", ["GitHub reports the merge blocked"]))
+        self.assertIn("it can't merge yet: GitHub reports the merge blocked", self.events())
+        self.assertNotIn("ready to merge", self.events())
+        self.assertIn("ready, PR #100 can't merge yet", self.hub.job_badge(job))
+        self.assertIn("<span>Merge blocked by GitHub</span>", page)
+        self.assertIn("It is approved, but GitHub does not allow the merge yet.", page)
+        self.set_view("100", **view, mergeStateStatus="CLEAN")
+        self.tick()
+        self.assertEqual(self.job()["state"], "done")
+
     def test_a_pr_card_says_what_github_waits_on_then_asks_for_the_merge_and_leaves_once_merged(self):
         job = self.reach_pr_open()
         self.set_view("100", headRefOid=job["pushed_sha"], statusCheckRollup=[{"__typename": "CheckRun", "name": "smoke", "status": "IN_PROGRESS"}])
@@ -1771,7 +1795,7 @@ class BoardTest(HubTest):
         self.assertIn("<title>Agent hub</title>", page)
         self.assertNotIn("merge ABC-400", self.body(page))
 
-        self.set_view("100", headRefOid=job["pushed_sha"], reviewDecision="APPROVED", statusCheckRollup=[green])
+        self.set_view("100", headRefOid=job["pushed_sha"], reviewDecision="APPROVED", mergeStateStatus="CLEAN", statusCheckRollup=[green])
         self.tick()
         page = self.page()
         self.assertIn("<span>Ready to merge</span>", page)

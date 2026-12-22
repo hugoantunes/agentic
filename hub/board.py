@@ -1058,7 +1058,7 @@ def job_status(job: dict) -> tuple:
     if job["state"] == hub.PR_OPEN:
         return "github", "Open"
     if job["state"] == hub.READY:
-        return "approval", "Awaiting approval"
+        return "approval", "Awaiting approval" if hub.lacks_approval(job) else "Merge blocked by GitHub"
     if job["state"] == hub.DONE:
         return "good", "Ready to merge"
     if job["next_run"]:
@@ -1374,9 +1374,10 @@ def decision_body(job: dict) -> str:
 def pr_body(job: dict) -> str:
     """What the PR waits on, as the hub's last poll of GitHub found it; nothing listed means nothing known, not all green."""
     waits = job["pr"].get("waiting_on") or []
+    ready_wait = "It waits for an approval; it cannot merge before that." if hub.lacks_approval(job) else "It is approved, but GitHub does not allow the merge yet."
     lead = {
         hub.PR_OPEN: "The PR is open on GitHub.",
-        hub.READY: "Green build, no open review thread, no conflict, no base migration missing. It waits for an approval; it cannot merge before that.",
+        hub.READY: f"Green build, no open review thread, no conflict, no base migration missing. {ready_wait}",
         hub.DONE: f"Ready and approved. Type {command('merge ' + job['id'])} in the control session.",
     }[job["state"]]
     waiting = f'<p>Waiting on:</p><ul class="waits">{"".join(f"<li>{escape(wait)}</li>" for wait in waits)}</ul>' if waits else ""
