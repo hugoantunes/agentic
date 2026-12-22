@@ -156,8 +156,9 @@ Yours after rollout: <user checks; the critical flow>
    ```
 
    - It exits when every Running pod of the app runs the tag, and the staging pin is the tag if
-     you gave `--pin`. It checks pods one by one, because a Deployment's ready count also counts
-     old pods. A check that hits an old pod tests the previous rc and can leave orphan data.
+     you gave `--pin`. With `--migrate-job`, that Job must also have succeeded for the tag. It
+     checks pods one by one, because a Deployment's ready count also counts old pods. A check that
+     hits an old pod tests the previous rc and can leave orphan data.
    - Claude Code notifies you when it exits, so don't poll.
    - If a deployment that the deploy chain doesn't manage stays on an old image, rerun the wait
      with `--ignore <name prefix>`.
@@ -168,8 +169,13 @@ Yours after rollout: <user checks; the critical flow>
    - **3:** ask the user to run the cluster's login command, then rerun the wait.
    - **4 (migration failed):** don't rerun the wait. Read the log with the printed command, and
      report the cause as a no-go.
-   - **1 (timeout), or the "staging pin" hint:** the deploy-repo bump didn't land. List the bump
-     workflow's last runs.
+   - **The "can't be read" hint for the migration Job:** the cluster can delete a finished Job. Read
+     the migration's result in the GitOps app or the logs. If it succeeded, stop the wait and rerun
+     it without `--migrate-job`. If you find no result, report that as a no-go.
+   - **1 (timeout) with every pod on the tag:** the migration didn't finish. Read the Job's log and
+     the GitOps app's sync state, and report the cause.
+   - **1 (timeout) with the pin on an older version, or the "staging pin" hint:** the deploy-repo
+     bump didn't land. List the bump workflow's last runs.
      - If it failed on a rejected push, a rerun fails the same way, because it reuses the stale
        SHA. Ask the user, then start **one** fresh bump through the workflow's own trigger.
        Several parallel triggers only race again.

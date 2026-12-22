@@ -13,6 +13,8 @@ by one, because a Deployment's ready count also counts pods on the old image.
 `--image` is the image name without registry or tag: `my-api` matches
 `registry.example.com/team/my-api:1.4.0-rc.0`.
 
+With `--migrate-job`, done also needs that Job to have succeeded for the tag.
+
 Exit codes: 0 done, 1 timeout, 2 the build run failed, 3 kubectl needs a new login,
 4 the tag's migration job failed and, with `--argo-app`, Argo CD has no sync retry left.
 """
@@ -159,6 +161,7 @@ def main():
     deadline = time.time() + args.minutes * 60
     published_at = None
     hinted = False
+    job_hinted = False
     last_line = None
     while time.time() < deadline:
         try:
@@ -193,8 +196,12 @@ def main():
             print(f"hint: staging pin still {pin} 5 minutes after the build; check the deploy repo's bump workflow", flush=True)
             hinted = True
         if (pin is None or pin == args.tag) and total and not pending:
-            print(f"done: every Running pod of {args.image} on staging runs {args.tag}", flush=True)
-            sys.exit(0)
+            if migrate in (None, f"{args.tag} succeeded"):
+                print(f"done: every Running pod of {args.image} on staging runs {args.tag}", flush=True)
+                sys.exit(0)
+            if migrate == "none" and not job_hinted:
+                print(f"hint: the pods run {args.tag}, but job/{args.migrate_job} can't be read; if the cluster deletes finished Jobs, check the migration in the GitOps app or the logs, then rerun without --migrate-job", flush=True)
+                job_hinted = True
         time.sleep(POLL_SECONDS)
     print("timed out", flush=True)
     sys.exit(1)
