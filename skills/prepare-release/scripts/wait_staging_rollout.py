@@ -13,7 +13,8 @@ by one, because a Deployment's ready count also counts pods on the old image.
 `--image` is the image name without registry or tag: `my-api` matches
 `registry.example.com/team/my-api:1.4.0-rc.0`.
 
-Exit codes: 0 done, 1 timeout, 2 the build run failed, 3 kubectl needs a new login.
+Exit codes: 0 done, 1 timeout, 2 the build run failed, 3 kubectl needs a new login,
+4 the tag's migration job failed and, with `--argo-app`, Argo CD has no sync retry left.
 """
 
 import argparse
@@ -26,6 +27,7 @@ import time
 
 POLL_SECONDS = 20
 PIN_GRACE_SECONDS = 300
+ARGO_GAVE_UP = ("Failed", "Error")
 MAX_PENDING_SHOWN = 5
 REAUTH_MARKERS = ("reauth", "auth login", "token has expired", "refresh token", "must be logged in", "Unauthorized")
 VERSION_IN_TEXT = re.compile(r"\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z]+\.\d+)?\b")
@@ -106,9 +108,14 @@ def migrate_state(args):
     job = kubectl_json(args, "-n", args.namespace, "get", "job", args.migrate_job)
     if not job:
         return "none"
-    status = job.get("status", {})
-    outcome = "succeeded" if status.get("succeeded") else "failed" if status.get("failed") else "running"
+    finished = {condition["type"] for condition in job.get("status", {}).get("conditions", []) if condition["status"] == "True"}
+    outcome = "succeeded" if "Complete" in finished else "failed" if "Failed" in finished else "running"
     return f"{split_image(job['spec']['template']['spec']['containers'][0]['image'])[1]} {outcome}"
+
+
+def migration_failed(tag, migrate, argo):
+    """Whether the tag's migration job failed for good; Argo CD reports a final phase only after its last sync retry, and each retry can run the job again."""
+    return migrate == f"{tag} failed" and (argo is None or argo.endswith(ARGO_GAVE_UP))
 
 
 def owned_by_replicaset(pod):
@@ -158,11 +165,13 @@ def main():
             publish, run_id = publish_state(args) if watch_publish else (None, None)
             pin = staging_pin(args) if args.pin else None
             total, pending = pod_state(args)
+            argo = argo_state(args) if args.argo_app else None
+            migrate = migrate_state(args) if args.migrate_job else None
             parts = [
                 f"publish={publish}" if watch_publish else "",
                 f"pin={pin}" if args.pin else "",
-                f"argo={argo_state(args)}" if args.argo_app else "",
-                f"migrate={migrate_state(args)}" if args.migrate_job else "",
+                f"argo={argo}" if args.argo_app else "",
+                f"migrate={migrate}" if args.migrate_job else "",
                 describe(total, pending),
             ]
         except NeedsReauth as error:
@@ -175,6 +184,9 @@ def main():
         if publish == "completed failure":
             print(f"build failed: gh run view {run_id} -R {args.gh_repo} --log-failed", flush=True)
             sys.exit(2)
+        if migration_failed(args.tag, migrate, argo):
+            print(f"migration failed: kubectl --context {args.context} -n {args.namespace} logs job/{args.migrate_job} --tail=30", flush=True)
+            sys.exit(4)
         if publish == "completed success" and published_at is None:
             published_at = time.time()
         if args.pin and published_at and pin != args.tag and not hinted and time.time() - published_at > PIN_GRACE_SECONDS:

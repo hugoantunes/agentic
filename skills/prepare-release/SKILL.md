@@ -166,6 +166,8 @@ Yours after rollout: <user checks; the critical flow>
    - **2 (build failed):** read `gh run view <id> --log-failed` through a subagent, and report the
      cause.
    - **3:** ask the user to run the cluster's login command, then rerun the wait.
+   - **4 (migration failed):** don't rerun the wait. Read the log with the printed command, and
+     report the cause as a no-go.
    - **1 (timeout), or the "staging pin" hint:** the deploy-repo bump didn't land. List the bump
      workflow's last runs.
      - If it failed on a rejected push, a rerun fails the same way, because it reuses the stale
