@@ -475,6 +475,20 @@ class PipelineTest(HubTest):
         self.tick()
         self.assertEqual(self.job()["state"], "reviewing")
 
+    def test_a_result_that_meets_a_git_failure_is_settled_once_git_works_again(self):
+        self.script(**self.happy_steps())
+        self.enqueue()
+        git_dir, away = Path(self.repo) / ".git", self.root / "git-away"
+        for role in ("developer", "reviewer"):
+            self.tick_until(lambda job: job["spoke"] and job["spoke"]["role"] == role)
+            git_dir.rename(away)
+            self.tick(3)
+            self.assertEqual((self.job()["spoke"]["role"], self.job()["errors"]), (role, 3))
+            away.rename(git_dir)
+        self.tick_until(lambda job: job["state"] == "pr_open")
+        self.assertEqual([entry["role"] for entry in self.runs()], ["developer", "reviewer", "documenter"])
+        self.assertEqual(self.events().count("hub error 3 times in a row, still trying: settle_spoke: "), 2)
+
 
 class DecisionTest(HubTest):
     def test_a_crash_with_no_envelope_fails_the_spoke_and_leaves_its_spend_to_the_next_resume(self):

@@ -741,7 +741,19 @@ def record_run(job: dict, spoke: dict, result: dict) -> None:
         runs.write(json.dumps(entry) + "\n")
 
 
+def checkout_after(job: dict) -> dict:
+    """The commit a finished spoke ended on, and whether it left uncommitted changes."""
+    repo = job["repo_path"]
+    return {"head": git_out(repo, "rev-parse", "HEAD"), "dirty": dirty(repo)}
+
+
 def settle(state: dict, job: dict, result: dict) -> None:
+    """Record the finished run and take the job's next step.
+
+    The checkout is read before the job changes, so a git failure leaves the spoke in place and the next tick settles it again.
+    """
+    if result["status"] in ("done", "needs_fix"):
+        result = {**result, "checkout": checkout_after(job)}
     spoke = job["spoke"]
     job["spoke"] = None
     result = run_share(job, result)
@@ -790,17 +802,17 @@ def step_after(job: dict) -> tuple:
     return DOCUMENTING, spoke_run("documenter")
 
 
-def clean_after(job: dict, role: str, step: tuple) -> bool:
+def clean_after(job: dict, role: str, result: dict, step: tuple) -> bool:
     """A spoke that ends with done or needs_fix has committed its work; leftovers park the job."""
-    if not dirty(job["repo_path"]):
+    if not result["checkout"]["dirty"]:
         return True
     wait_on_you(job, f"the {role} left uncommitted changes in {job['repo_path']}; commit or discard them", step)
     return False
 
 
-def note_reviewed(job: dict) -> None:
+def note_reviewed(job: dict, result: dict) -> None:
     """Remember the commit a finished review ended on, so the next review of this job covers only what came after."""
-    job["reviewed_sha"] = git_out(job["repo_path"], "rev-parse", "HEAD")
+    job["reviewed_sha"] = result["checkout"]["head"]
 
 
 def keep_tldr(job: dict, tldr: dict) -> None:
@@ -825,9 +837,9 @@ def on_done(state: dict, job: dict, role: str, result: dict) -> None:
     if result.get("report"):
         keep_report(job, result["report"])
     if role == "reviewer":
-        note_reviewed(job)
+        note_reviewed(job, result)
     step = step_after(job)
-    if not clean_after(job, role, step):
+    if not clean_after(job, role, result, step):
         return
     if role == "reviewer" and result.get("full_suite_on_final_tree") == "not run":
         tests = one_line(result.get("tests", ""), 300)
@@ -868,11 +880,11 @@ def on_needs_fix(state: dict, job: dict, role: str, result: dict) -> None:
     if result.get("report"):
         keep_report(job, result["report"])
     if reviewed:
-        note_reviewed(job)
+        note_reviewed(job, result)
     findings = trigger_path(job, "findings.md")
     findings.write_text(fix_requests_text(role, result))
     step = (DEVELOPING, spoke_run("developer", "--findings", str(findings)))
-    if not clean_after(job, role, step):
+    if not clean_after(job, role, result, step):
         return
     if reviewed:
         job["rounds"]["review"] += 1
