@@ -49,7 +49,8 @@ Put these facts, as one block, in every agent prompt below.
   the same deploy repo, the second bump is rejected.
 - **Staging writes go through the project's write tool.** Any other write needs the user's OK
   first: in-pod scripts that write, API keys, users, `kubectl` changes, or a manual deploy
-  trigger. On prod, only read.
+  trigger. On prod, only read: the observability tool, the deploy repo's pins, and the prod
+  checks from the plans, as SELECTs through `readonly_query.py`.
 - **Never post to a chat channel.**
 - **Pass the context and the namespace on every `kubectl` call.** The current context is often
   another cluster.
@@ -133,7 +134,7 @@ Risks: <risk agent's blockers and top rows, or "no blockers">
 Ride-along deploy-repo commits: <list | none>
 Open approved PRs not in this release: <list | none>
 Needs your OK: <needs-approval checks, one line each | none>
-Prod checks before the prod tag: <read-only prod queries from the plans, with the result that blocks | none>
+Prod checks (run in Step 5): <read-only prod queries from the plans, with the result that blocks | none>
 Release steps: <manual steps per env and order constraints with other repos, from the plans | none>
 Yours after rollout: <user checks; the critical flow>
 ```
@@ -186,8 +187,12 @@ health agent. Start the rest as slots free up.
 
 In one message:
 1. **SendMessage each ticket agent:**
-   > `<rc tag>` runs on every staging pod since `<HH:MM UTC>`. Do your RUN phase now. Approved
-   > needs-approval checks: `<list | none>`. Return only the RUN block.
+   > `<rc tag>` runs on every staging pod since `<HH:MM UTC>`. Do your RUN phase now, including
+   > your prod check if your plan has one. Approved needs-approval checks: `<list | none>`.
+   > Return only the RUN block.
+
+   Prod checks run here, before the go/no-go, because the prod tag can follow the report within
+   minutes. A prod check that runs after the prod deploy finds a gap only once customers see it.
 2. **Spawn a `general-purpose` health agent:**
    > Read-only. Staging `<app>` `<rc tag>` started rolling out at `<HH:MM UTC>`, and every pod
    > ran it by `<HH:MM UTC>`. Project facts: `<block>`. Load the observability tools with
@@ -226,13 +231,15 @@ Health: <new errors | none>; migration job <ok | n/a>; restarts <n>.
 Not checked: <items, with why>
 Yours: <critical flow result if the user gave it; user checks>
 Leftover staging data: <ids | none>
-Before the prod tag: <prod checks from the plans; offer to run each read-only query once the user says so | none>
+Prod checks: <per check and env: ok, or the gap and the fix that must run before the prod tag | none>
 Release steps: <manual steps per env and order constraints, from the plans | none>
 Prod (yours): `git tag -a <X.Y.Z> <rc sha> -m <X.Y.Z>`, then `git push origin <X.Y.Z>` alone. Then the prod deploy steps from the project facts.
 ```
 
 **Set the verdict:**
 - **NO-GO:** any FAIL, or new staging errors tied to a ticket.
+- **GO after <fix>:** a prod check found a gap that a fix closes, such as a backfill. The prod
+  tag waits until the fix has run. Writing the fix to prod is the user's call: ask first.
 - **GO with caveats:** checks were BLOCKED or SKIPPED, or an item stays not checked.
 - **GO:** everything passed.
 

@@ -14,8 +14,9 @@ these blocks side by side, so extra prose costs everyone context.
 
 ## Rules
 
-- **Staging only.** Use the staging context and namespace from the project facts on every
-  `kubectl` call. Never touch a prod context.
+- **Staging only, apart from your prod check.** Use the staging context and namespace from the
+  project facts on every `kubectl` call. Touch a prod context only for the prod check in RUN,
+  under its own rules below.
 - **Reads are free.** Allowed: `get`, `describe`, `logs` with `--since` or `--tail` (never `-f`),
   and `exec` running read-only scripts. Never run `get secret`, `-o yaml` on a Deployment or a
   full `env` dump: they can print credentials.
@@ -63,8 +64,8 @@ these blocks side by side, so extra prose costs everyone context.
 7. **List what staging can't prove**, with the reason. Examples: a flag value you can't read,
    MFA login, restricted-user cases, prod-only data.
 8. **Name any prod check.** If the change can break on prod data that staging doesn't have, give
-   the read-only prod query to run before the prod tag. Examples: rows a new gate depends on, or
-   coverage a removed fallback relied on. You don't run it. The main session asks the user.
+   the read-only prod query and the result that blocks. Examples: rows a new gate depends on, or
+   coverage a removed fallback relied on. You run it in RUN, and name the fix if it finds a gap.
 
 ```
 TICKET: <key(s)> — <title> (PR #<n>, <author>)
@@ -92,14 +93,36 @@ your checks in order.
 - If a result looks like the old behavior, check the image of the pod that served it before you
   call it a FAIL. Logs and traces usually carry the version that served a request.
 - Delete your throwaway objects at the end. List anything you couldn't delete.
+- If your plan has a prod check, run it on every prod environment under the rules in "Prod
+  check".
 
 ```
 TICKET: <key(s)>
 1. PASS|FAIL|BLOCKED|SKIPPED — <check> — evidence: <one line>
 2. ...
+PROD CHECK: <none | per env: <env> (<ctx>, pod image <tag>): <counts> — ok | gap>
+PROD FIX: <what must run before the prod tag, e.g. a backfill script per env | none>
 LEFTOVER DATA: <ids | none>
 VERDICT: pass | fail | partial — <one line>
 ```
+
+## Prod check
+
+Prod is read-only for you. The only prod action allowed is your SELECT:
+1. Copy `scripts/readonly_query.py` from this skill's directory to the scratchpad, and set
+   `QUERY`.
+2. Find the app's namespace in each prod context, e.g. with
+   `kubectl --context <ctx> get deploy -A --field-selector metadata.name=<app>`.
+3. Run it with the in-pod exec command from the recipes, against the prod context. The script
+   opens a read-only session, so PostgreSQL rejects any write.
+4. Read the image tag of the app's pods with `kubectl get pods`, and report it.
+
+Rules:
+- No in-pod app code, no other exec, no writes through any tool, no `get secret`, no `-o yaml`
+  on a Deployment, no env dump.
+- Never run a fix, even a backfill script the PR names. Report it as PROD FIX; the user decides.
+- Filter on an indexed column or use LIMIT: prod tables are large. List at most 20 affected ids
+  per env.
 
 ## Staging recipes
 
