@@ -205,9 +205,10 @@ while it runs: the run's last message is its result, and every question goes the
   - To leave a check annotation as is, ask first. Leaving it is right only for a false positive,
     a fix that breaks a contract (a required signature, an outside API's field name), a cause
     older than the PR, a security hotspot, a rule that misfires on test code, or a rule that
-    conflicts with the repo's conventions. Name the annotation by its `Comment:` URL in the
-    question. Reply to it only after the user allows it, with the reason. A fixed annotation
-    gets no reply.
+    conflicts with the repo's conventions. Give the question an option that leaves the
+    annotation, with its `Comment:` URL in that option's `leaves`, and an option that fixes it.
+    Only the user's pick of the `leaves` option allows it. Then reply to it with the reason. If
+    the user allows it in other words, ask again. A fixed annotation gets no reply.
   - Never silence a check annotation: no `NOSONAR`, `noqa`, `type: ignore` or other suppression
     comment, and never change its status in the service.
   - A heading marked `failed check` is a service's check that failed, with its summary. Fix what
@@ -264,7 +265,8 @@ fill it. Without one, print a single JSON object with these fields:
     `path:line`.
   - `evidence`: what you found and what you ran. Mark an inference as one.
   - `options`: 2 to 4. `label` names the choice in words, never a letter. `effect` says what
-    you will do and what changes for the code's users.
+    you will do and what changes for the code's users. `leaves` is only for an option that
+    leaves a check annotation as is: it lists the annotation's `Comment:` URL.
   - `recommended`: the label of the option you would pick.
   - Don't hand the user a task inside a question. When an option depends on a fact you
     couldn't check, say so in its `effect`.

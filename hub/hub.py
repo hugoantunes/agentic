@@ -734,14 +734,21 @@ def classify(stdout: str, stderr: str, returncode: Optional[int]) -> dict:
 
 
 def record_run(job: dict, spoke: dict, result: dict) -> None:
-    """Append the run's cost, advisor calls and modelUsage to runs.jsonl, for the trial's measurements; an unknown cost is null."""
+    """Append the run's cost, advisor calls and modelUsage to runs.jsonl, for the trial's measurements; an unknown cost is null.
+
+    A hub killed before it saved its state settles the same run again, so a run already in the file is not added twice.
+    """
+    path = run_dir(job) / "runs.jsonl"
+    recorded = filter(None, map(session_output, read_text(str(path)).splitlines()))
+    if any((run.get("session_id"), run.get("seq")) == (spoke["session_id"], spoke["seq"]) for run in recorded):
+        return
     entry = {
         "job": job["id"], "seq": spoke["seq"], "role": spoke["role"], "session_id": spoke["session_id"],
         "resumed": spoke["resumed"], "started": spoke["started"], "ended": now(), "status": result["status"],
         "summary": result.get("summary", ""), "cost_usd": result["cost_usd"],
         "advisor_calls": result["advisor_calls"], "model_usage": result["model_usage"],
     }
-    with (run_dir(job) / "runs.jsonl").open("a") as runs:
+    with path.open("a") as runs:
         runs.write(json.dumps(entry) + "\n")
 
 
@@ -915,8 +922,19 @@ def structured_asks(hold: dict) -> list:
     return asks if len(asks) == len(hold["questions"]) else []
 
 
+def with_exceptions_shown(question):
+    """The question with each option's effect naming the check annotations it leaves as is, so the user sees what a pick allows."""
+    if not isinstance(question, dict):
+        return question
+    options = [
+        {**option, "effect": f"{option.get('effect', '')} (leaves as is: {', '.join(option['leaves'])})"} if option.get("leaves") else option
+        for option in question.get("options") or []
+    ]
+    return {**question, "options": options}
+
+
 def on_needs_decision(state: dict, job: dict, role: str, result: dict) -> None:
-    asked = result.get("questions") or [result.get("summary", "")]
+    asked = [with_exceptions_shown(question) for question in result.get("questions") or [result.get("summary", "")]]
     questions = [question_text(number, question) for number, question in enumerate(asked, 1)]
     asks = [question for question in asked if isinstance(question, dict)]
     job["hold"] = {"kind": "decision", "questions": questions, "asks": asks, "since": now()}
@@ -1012,7 +1030,7 @@ def keep_replies(job: dict, replies: list) -> None:
 
     A reply to a review bot's summary is dropped: the summary asks for nothing. A reply to a
     comment the hub never sent is a draft for the user. A reply to a check annotation is the
-    reason to leave it as is; it counts only when given after a decision of the user in the round.
+    reason to leave it as is; it counts only after the user picked an option that leaves it.
     """
     pending = pr_record(job)["pending_replies"] if job["pr"] else {}
     sent = {comment_id(key) for key in job["pr"]["seen"]} if job["pr"] else set()
@@ -1177,16 +1195,34 @@ def write_body(job: dict, bullets: list, tldr: Optional[dict] = None) -> Path:
     return path
 
 
+def existing_pr(job: dict) -> str:
+    """The URL of the one open PR from the repo's own branch into the base at the pushed commit; "" when none or several match.
+
+    A hub killed between `gh pr create` and saving its state leaves such a PR behind.
+    """
+    listed = gh(
+        "pr", "list", "--repo", job["slug"], "--state", "open", "--head", job["branch"],
+        "--json", "url,headRefName,baseRefName,headRefOid,isCrossRepository", check=False,
+    )
+    if listed.returncode:
+        return ""
+    wanted = (job["branch"], job["base"], job["pushed_sha"], False)
+    matches = [pr["url"] for pr in json.loads(listed.stdout) if (pr["headRefName"], pr["baseRefName"], pr["headRefOid"], pr["isCrossRepository"]) == wanted]
+    return matches[0] if len(matches) == 1 else ""
+
+
 def open_pr(job: dict, body: Path) -> str:
+    """Open the job's PR, or take over the one a killed hub already opened; return the error, or ""."""
     created = gh(
         "pr", "create", "--repo", job["slug"], "--base", job["base"], "--head", job["branch"],
         "--title", job["title"], "--body-file", str(body), check=False,
     )
-    if created.returncode:
+    found = existing_pr(job) if created.returncode else ""
+    if created.returncode and not found:
         return last_line(created.stderr) or f"exit status {created.returncode}"
-    url = last_line(created.stdout)
+    url = found or last_line(created.stdout)
     job["pr"] = {"number": int(url.rstrip("/").rsplit("/", 1)[1]), "url": url, "head": "", "ready_sha": "", "seen": [], "reruns": {}, "handled": [], "note": ""}
-    event(job["id"], f"opened PR #{job['pr']['number']}: {url}", notice=True)
+    event(job["id"], f"{'took over the open' if found else 'opened'} PR #{job['pr']['number']}: {url}", notice=True)
     return ""
 
 
@@ -2171,12 +2207,15 @@ def answers_by_number(answer: str, count: int) -> dict:
     return {int(number): text for number, text in ANSWER_PART.findall(answer)}
 
 
+def picked_option(ask: dict, answer: str) -> dict:
+    """The option whose label is the answer, or {} for an answer in the user's own words."""
+    return next((option for option in ask.get("options") or [] if option.get("label", "").strip().lower() == answer.strip().lower()), {})
+
+
 def chosen(ask: dict, answer: str) -> str:
     """The answer with the effect of the option it names, so the decision reads without the question's menu."""
-    for option in ask.get("options") or []:
-        if option.get("label", "").strip().lower() == answer.strip().lower():
-            return f"{option['label']}: {option.get('effect', '')}"
-    return answer
+    option = picked_option(ask, answer)
+    return f"{option['label']}: {option.get('effect', '')}" if option else answer
 
 
 def decisions(hold: dict, answer: str) -> list:
@@ -2210,18 +2249,21 @@ def record_decision(plan: Path, decided: list) -> None:
     plan.write_text(updated + ("\n" + tail if tail else ""))
 
 
-def names_url(text: str, url: str) -> bool:
-    """Whether the text holds the whole URL, not only as the start of a longer one; punctuation can follow it."""
-    return re.search(re.escape(url) + r"""(?![^\s)>\]`'"]*[\w/])""", text) is not None
+def note_decided_annotations(job: dict, hold: dict, answer: str) -> None:
+    """Let a reply leave a check annotation as is only when an option the user picked lists it under `leaves`.
 
-
-def note_decided_annotations(job: dict, questions: str) -> None:
-    """Mark each pending check annotation the answered questions name by its URL: a reply to it from now on can leave it as is."""
+    Any other answer to a question that offered it withdraws an earlier permission.
+    """
     if not job["pr"]:
         return
+    answers = answers_by_number(answer, len(hold["questions"]))
+    offered, granted = set(), set()
+    for number, ask in enumerate(structured_asks(hold), 1):
+        offered.update(url for option in ask.get("options") or [] for url in option.get("leaves") or [])
+        granted.update(picked_option(ask, answers.get(number, answer)).get("leaves") or [])
     for url, entry in pr_record(job)["pending_replies"].items():
-        if "annotation" in entry and names_url(questions, url):
-            entry["decided"] = True
+        if "annotation" in entry and url in offered:
+            entry.update(decided=url in granted, allowed=url in granted and entry.get("allowed", False))
 
 
 def decide(job: dict, answer: str) -> None:
@@ -2229,7 +2271,7 @@ def decide(job: dict, answer: str) -> None:
     if not hold or hold["kind"] != "decision":
         raise HubError(f"{job['id']} has no open question")
     decided = decisions(hold, answer)
-    note_decided_annotations(job, "\n".join(hold["questions"]))
+    note_decided_annotations(job, hold, answer)
     record_decision(Path(job["plan"]), decided)
     if plan_copy(job).is_file():
         record_decision(plan_copy(job), decided)

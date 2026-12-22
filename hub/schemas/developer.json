@@ -15,7 +15,11 @@
             "type": "array",
             "items": {
               "type": "object",
-              "properties": {"label": {"type": "string"}, "effect": {"type": "string"}},
+              "properties": {
+                "label": {"type": "string"},
+                "effect": {"type": "string"},
+                "leaves": {"type": "array", "items": {"type": "string"}, "description": "The Comment: URL of each check annotation this option leaves as is"}
+              },
               "required": ["label", "effect"]
             }
           },

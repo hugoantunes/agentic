@@ -135,7 +135,15 @@ elif args[:3] == ["api", "--method", "POST"]:
 elif args[0] == "api":
     for item in state["api"].get(args[2], []):
         print(json.dumps(item))
+elif args[:2] == ["pr", "list"]:
+    print(json.dumps([{"url": pr["url"], "headRefName": pr["head"], "baseRefName": pr["base"], "headRefOid": pr["view"]["headRefOid"], "isCrossRepository": False}
+                      for pr in state["prs"].values() if pr["view"]["state"] == "OPEN" and pr["head"] == option("--head")]))
 elif args[:2] == ["pr", "create"]:
+    for pr in state["prs"].values():
+        if (pr["view"]["state"], pr["head"], pr["base"]) == ("OPEN", option("--head"), option("--base")):
+            save()
+            sys.stderr.write(f"a pull request for branch already exists:\n{pr['url']}\n")
+            sys.exit(1)
     number = str(state["next_number"])
     state["next_number"] += 1
     url = f"https://github.com/{option('--repo')}/pull/{number}"
@@ -534,6 +542,36 @@ class DecisionTest(HubTest):
         self.assertIn("Log the call? → only at 10:30 on debug\n", plan)
 
 
+class PrRecoveryTest(HubTest):
+    def test_a_hub_killed_after_it_opened_the_pr_takes_it_over_only_at_the_pushed_commit(self):
+        self.script(**self.happy_steps())
+        self.enqueue()
+        self.tick_until(lambda job: job["spoke"] and job["spoke"]["role"] == "documenter")
+        self.hub.tick(self.hub.load_state())
+        self.assertIsNone(self.job()["pr"])
+        self.set_view("100", headRefOid="0" * 40)
+        self.tick()
+        self.assertEqual(self.job()["state"], "waiting_on_you")
+
+        head = self.remote_head(self.job()["branch"])
+        self.set_view("100", headRefOid=head)
+        self.control(self.hub.go, "ABC-400")
+        self.tick()
+        job = self.job()
+        self.assertEqual((job["state"], job["pr"]["number"], job["pr"]["head"]), ("pr_open", 100, head))
+        self.assertEqual(list(self.read_gh()["prs"]), ["100"])
+        self.assertEqual([run["role"] for run in self.runs()], ["developer", "reviewer", "documenter"])
+        self.assertEqual(self.hub.load_state()["checkouts"], {})
+
+    def test_an_open_pr_is_taken_over_only_on_one_exact_match(self):
+        job = {"slug": "acme/widgets", "branch": "fix/a", "base": "master", "pushed_sha": "abc"}
+        exact = {"url": "u1", "headRefName": "fix/a", "baseRefName": "master", "headRefOid": "abc", "isCrossRepository": False}
+        fork, other_base = {**exact, "url": "u2", "isCrossRepository": True}, {**exact, "url": "u3", "baseRefName": "release"}
+        for listed, found in (([fork, exact, other_base], "u1"), ([fork, other_base], ""), ([exact, {**exact, "url": "u4"}], "")):
+            with self.subTest(found=found, listed=len(listed)), mock.patch.object(self.hub, "gh", return_value=mock.Mock(returncode=0, stdout=json.dumps(listed))):
+                self.assertEqual(self.hub.existing_pr(job), found)
+
+
 class ReviewRoundsTest(HubTest):
     def test_a_review_whose_full_suite_missed_the_final_tree_waits_for_go(self):
         steps = self.happy_steps()
@@ -772,23 +810,28 @@ class PullRequestTest(HubTest):
         self.tick()
         self.assertEqual(self.job()["state"], "ready")
 
-    def test_a_check_annotation_is_left_as_is_only_when_your_decision_named_it(self):
+    def test_a_check_annotation_is_left_as_is_only_when_you_picked_the_option_that_leaves_it(self):
         head = self.reach_pr_open()["pushed_sha"]
         kept_url = "https://sonarcloud.io/project/issues?id=w&issues=AX1&pullRequest=100"
         other_url = "https://sonarcloud.io/project/issues?id=w&issues=AX2&pullRequest=100"
         notes = [self.annotation(1, 'Remove the unused function parameter "x".', "AX1"), self.annotation(2, "Rename this variable.", "AX2")]
         self.report_checks(head, [self.service_run("success", 2)], notes)
-        ask = {"question": f"Leave {kept_url} as is?", "evidence": "callers pass x", "options": [{"label": "Leave it", "effect": "no change"}], "recommended": "Leave it"}
+        asks = [
+            {"question": f"Leave {url} as is?", "evidence": "callers pass x", "recommended": "Leave it",
+             "options": [{"label": "Leave it", "effect": "no change", "leaves": [url]}, {"label": "Fix it", "effect": "a new signature"}]}
+            for url in (kept_url, other_url)
+        ]
         replies = [{"comment": kept_url, "body": "Callers pass x."}, {"comment": other_url, "body": "A false positive."}]
         self.script(
             developer=[
-                {"result": {"status": "needs_decision", "questions": [ask]}},
+                {"result": {"status": "needs_decision", "questions": asks}},
                 {"write": {"app.py": "kept = []\n"}, "commit": "fix/ABC-400: keep x\n\n- keeps x", "result": {"status": "done", "replies": replies}},
             ],
             documenter=[{"result": {"status": "done"}}],
         )
         self.tick_until(lambda job: job["hold"] is not None)
-        self.control(lambda state: self.hub.decide(self.hub.find_job(state, "ABC-400"), "Leave it"))
+        self.assertIn(f"(Leave it) no change (leaves as is: {kept_url})", self.job()["hold"]["questions"][0])
+        self.control(lambda state: self.hub.decide(self.hub.find_job(state, "ABC-400"), "1: Leave it; 2: Fix it"))
         self.tick_until(lambda job: job["state"] == "pr_open" and job["rounds"]["pr"] == 1)
         self.assertEqual(list(self.job()["pr"]["allowed"].values()), ["Callers pass x."])
         self.assertEqual(self.read_gh()["posted"], [])
@@ -818,14 +861,15 @@ class PullRequestTest(HubTest):
         same_link = self.annotation(9, "Another title.", "AX1")
         self.assertEqual([item["identity"] for item in findings(kept, same_link)], ["", ""])
 
-    def test_a_decision_covers_only_the_annotation_whose_whole_url_the_question_names(self):
-        first, twelfth = "https://svc.example/issues/1", "https://svc.example/issues/12"
-        for question, decided in ((f"Leave {twelfth} as is?", [twelfth]), (f"Leave {first}? Or `{twelfth}`.", [first, twelfth]), (f"Leave {first}/details?", [])):
-            with self.subTest(question):
-                pending = {url: {"annotation": url} for url in (first, twelfth)}
-                with mock.patch.object(self.hub, "pr_record", return_value={"pending_replies": pending}):
-                    self.hub.note_decided_annotations({"pr": {"number": 100}}, question)
-                self.assertEqual([url for url, entry in pending.items() if entry.get("decided")], decided)
+    def test_an_answer_that_picks_no_leave_option_withdraws_an_earlier_exception(self):
+        url = "https://svc.example/issues/1"
+        ask = {"question": f"Leave {url}?", "options": [{"label": "Leave it", "leaves": [url]}, {"label": "Fix it"}]}
+        for answer, kept in (("leave it", True), ("Fix it", False), ("Don't leave it", False)):
+            with self.subTest(answer):
+                entry = {"annotation": url, "decided": True, "allowed": True}
+                with mock.patch.object(self.hub, "pr_record", return_value={"pending_replies": {url: entry}}):
+                    self.hub.note_decided_annotations({"pr": {"number": 100}}, {"questions": [ask["question"]], "asks": [ask]}, answer)
+                self.assertEqual((entry["decided"], entry["allowed"]), (kept, kept))
 
     def green_check(self) -> dict:
         return {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/acme/widgets/actions/runs/7/job/1"}
