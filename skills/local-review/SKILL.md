@@ -126,6 +126,8 @@ review-watch use for PRs, so a check added there reaches both. Run `code-review`
 - the target is the prep's `diff:` command, `git diff <base> <before>` (append `-- <path>` when
   a path was given), and its `files:` root is the working tree;
 - the `standards` rules are the ones you read in step 2;
+- add this to the `code-review` arguments, word for word: "End with your findings as text in your
+  final message. Never call `StructuredOutput`: the caller can't see what you put there.";
 - with `--plan`, pass the plan's path to every reviewer subagent with the target, so its
   decisions count as settled. After `code-review` returns, run the planned-test check in
   `${CLAUDE_SKILL_DIR}/plan-tests.md`. It lives here, not in the shared rules, so `pr-review`
