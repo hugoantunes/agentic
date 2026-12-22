@@ -23,6 +23,7 @@ Without the plugin system, run `cp -R skills output-styles ~/.claude/` from a cl
 | `pr-review` | Reviews a PR or diff and posts the findings as one GitHub review | One `COMMENT` review. Never approves |
 | `local-review` | Reviews unpushed changes, applies the fixes, runs lint and tests | Working tree only. Never commits |
 | `tdd-ticket` | Implements a ticket test-first, after you approve the test plan | Code and tests. Commits only if asked |
+| `prepare-release` | Cuts a release candidate, checks each ticket in it on staging, and says go or no-go | One rc tag, pushed after you say go. Staging test data, deleted after. Never tags prod |
 | `release-notes` | Writes release notes from what actually runs in production | DM to yourself on Slack, or printed |
 | `review-watch` | Runs `pr-review` on each PR that requests your review, until midnight | One `COMMENT` review per PR, $15 cap each. Never approves |
 
@@ -31,6 +32,7 @@ Without the plugin system, run `cp -R skills output-styles ~/.claude/` from a cl
 /agentic:pr-review 42 [--no-comment] [--approve]
 /agentic:local-review [--no-tests]
 /agentic:tdd-ticket ABC-123
+/agentic:prepare-release [1.4.1]
 /agentic:release-notes [2026-W42]
 /agentic:review-watch [--slack-channel C0123456789] [--dry-run]
 ```
@@ -63,6 +65,18 @@ One session per ticket, always the same four steps:
 4. To answer the comments on your own PR, pick the Review Responder output style with
    `/output-style`.
 
+### Cut a release
+
+1. Run `/agentic:prepare-release`. It shows the next rc tag, the tickets in it and a staging
+   check plan per ticket.
+2. Say "push it". It pushes the rc tag and waits until every staging pod runs it.
+3. Run your critical flow on staging when it asks. Its agents run the other checks.
+4. Read the go/no-go report. It ends with the prod tag command, which you run yourself.
+
+- With no version, it takes the last prod tag plus one minor. For a hotfix, pass the version.
+- It asks once for the deploy chain, staging access and test fixtures. See
+  [Project setup](#project-setup).
+
 ### Run the agent hub
 
 1. Open one session, the control session, and type `/hub`. It starts the hub and a board at
@@ -77,7 +91,8 @@ at a time. [Set up the hub](#set-up-the-hub) has the one-time setup.
 ## Requirements
 
 - `git` and `python3`
-- `gh` and `jq` for `pr-review`; `gh` and the `claude` CLI for `review-watch`
+- `gh` and `jq` for `pr-review`; `gh` and the `claude` CLI for `review-watch`; `gh` for
+  `prepare-release`, plus `kubectl` if staging runs on Kubernetes
 - Optional: a tracker (MCP server or CLI), an observability tool, `kubectl`, the Slack connector,
   and [Slack env vars](skills/review-watch/SKILL.md#settings) for `review-watch`. Skills skip
   what isn't available and say so.
@@ -91,6 +106,8 @@ Skills ask once for what they can't find. To skip the questions, add these to yo
 - related repos and where they're checked out
 - environments, kube contexts, observability service names
 - release model and feature-flag provider
+- for `prepare-release`: the deploy chain from a tag to staging, the staging write tool, test
+  fixtures, and the critical flow you run by hand
 - commit message convention
 
 ## My settings
