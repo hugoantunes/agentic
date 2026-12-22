@@ -26,6 +26,7 @@ Without the plugin system, run `cp -R skills output-styles ~/.claude/` from a cl
 | `prepare-release` | Cuts a release candidate, checks each ticket in it on staging, and says go or no-go | One rc tag, pushed after you say go. Staging test data, deleted after. Never tags prod |
 | `release-notes` | Writes release notes from what actually runs in production | DM to yourself on Slack, or printed |
 | `review-watch` | Runs `pr-review` on each PR that requests your review, until midnight | One `COMMENT` review per PR, $15 cap each. Never approves |
+| `weekly-eval` | Compares a week of the agent hub's merged jobs with the week before and proposes at most one workflow change | One private report under the hub home. No posts or repo edits |
 
 ```
 /agentic:ticket-brief ABC-123
@@ -35,6 +36,7 @@ Without the plugin system, run `cp -R skills output-styles ~/.claude/` from a cl
 /agentic:prepare-release [1.4.1]
 /agentic:release-notes [2026-W42]
 /agentic:review-watch [--slack-channel C0123456789] [--dry-run]
+/agentic:weekly-eval [2026-W51]
 ```
 
 The plugin also adds the **Review Responder** output style (pick it with `/output-style`): it
@@ -87,6 +89,16 @@ One session per ticket, always the same four steps:
 
 Don't edit a repo's checkout while its job runs. The hub works in that checkout, one job per repo
 at a time. [Set up the hub](#set-up-the-hub) has the one-time setup.
+
+### Evaluate a week
+
+1. After the week ends, run `/agentic:weekly-eval`. For an earlier week, pass it, such as `2026-W51`.
+   It compares the hub's merged jobs with the week before.
+2. Read the evidence and decide whether to try the proposed change. The skill changes nothing itself.
+3. Run it again the next week. It checks the last proposed change against the new jobs.
+
+Reports stay in `~/.claude/hub/evaluations/`, or under `HUB_HOME` if you set it. To add your own weekly
+questions, write them in `prompt.md` in that folder.
 
 ## Requirements
 
