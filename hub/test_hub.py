@@ -799,12 +799,33 @@ class PullRequestTest(HubTest):
         self.assertEqual(self.job()["pr"]["waiting_on"], ["1 open check annotation", "no approval yet"])
         self.assertIn("1 check annotation still open on PR #100 after a developer round (app.py:2)", self.events())
 
+    def test_an_exception_never_passes_to_another_annotation_with_the_same_title(self):
+        def findings(*notes) -> list:
+            check = self.service_run("success", len(notes))
+            with mock.patch.object(self.hub, "service_checks", return_value=[check]), mock.patch.object(self.hub, "gh_items", return_value=list(notes)):
+                return self.hub.service_findings({"slug": "acme/widgets"}, "head")
+
+        def open_locations(job: dict, items: list) -> list:
+            return [item["location"] for item in self.hub.open_annotations(job, items)]
+
+        kept, other = self.annotation(1, "Rename it.", "AX1"), self.annotation(9, "Rename it.", "AX2")
+        job = {"pr": {"allowed": {findings(kept, other)[0]["identity"]: "Callers use the name."}}}
+        self.assertEqual(open_locations(job, findings(kept, other)), ["app.py:9"])
+        self.assertEqual(open_locations(job, findings(other)), ["app.py:9"])
+        self.assertEqual(open_locations(job, findings({**kept, "start_line": 5})), [])
+
+        unlinked = [{**note, "message": "No link."} for note in (kept, other)]
+        self.assertEqual([item["identity"] for item in findings(*unlinked)], ["", ""])
+        same_link = self.annotation(9, "Another title.", "AX1")
+        self.assertEqual([item["identity"] for item in findings(kept, same_link)], ["", ""])
+
     def green_check(self) -> dict:
         return {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/acme/widgets/actions/runs/7/job/1"}
 
     def green_view(self, head: str, **fields):
+        merge_state = "CLEAN" if fields.get("reviewDecision") == "APPROVED" else "BLOCKED"
         green = {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/acme/widgets/actions/runs/7/job/1"}
-        self.set_view("100", **{"headRefOid": head, "mergeStateStatus": "BLOCKED", "statusCheckRollup": [green], **fields})
+        self.set_view("100", **{"headRefOid": head, "mergeStateStatus": merge_state, "statusCheckRollup": [green], **fields})
 
     def test_a_green_pr_is_ready_and_an_approval_makes_it_done(self):
         head = self.reach_pr_open()["pushed_sha"]

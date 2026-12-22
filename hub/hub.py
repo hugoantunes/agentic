@@ -55,6 +55,7 @@ import signal
 import subprocess
 import time
 import uuid
+from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -136,6 +137,7 @@ NOTICE, INFO = "!", "-"
 PR_FIELDS = "state,headRefOid,mergeStateStatus,reviewDecision,statusCheckRollup"
 REBASE_STATES = frozenset({"BEHIND", "DIRTY"})
 MERGE_STATE_UNKNOWN = "UNKNOWN"
+MERGEABLE_STATES = frozenset({"CLEAN", "HAS_HOOKS", "UNSTABLE"})
 MERGE_STATE_WAIT = "GitHub has not computed the merge state yet"
 FAILED_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"})
 PASSED_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
@@ -1436,7 +1438,9 @@ def annotation_items(job: dict, check: dict) -> list:
     """The check's warning and failure annotations as review items.
 
     The key holds the service, the file, the title and a repeat count but not the line, so an
-    annotation keeps its key when a commit moves its line.
+    annotation keeps its key when a commit moves its line. The repeat count shifts when an earlier
+    repeat goes away, so a user's exception uses the identity instead: the same fields with the
+    link from the service's message.
     """
     app = check["app"]["slug"]
     items, repeats = [], {}
@@ -1446,8 +1450,9 @@ def annotation_items(job: dict, check: dict) -> list:
         title, message = (note.get("title") or "").strip(), (note.get("message") or "").strip()
         base = f"annotation:{app}:{note.get('path')}:{title or one_line(message, 120)}"
         repeats[base] = repeats.get(base, 0) + 1
+        link = LINK.search(message)
         items.append({
-            "key": f"{base}#{repeats[base]}", "author": app, "author_type": "Bot", "url": annotation_link(note),
+            "key": f"{base}#{repeats[base]}", "identity": f"{base}@{link[0] if link else ''}", "author": app, "author_type": "Bot", "url": annotation_link(note),
             "location": f"{note.get('path')}:{note.get('start_line') or '?'}",
             "body": "\n\n".join(filter(None, (title, message, note.get("raw_details")))), "at": check.get("completed_at") or "",
         })
@@ -1465,6 +1470,12 @@ def failed_check_item(check: dict, head: str) -> dict:
     }
 
 
+def without_shared_identities(items: list) -> list:
+    """The items, with an empty identity for each annotation that shares its identity or its link with another, so no exception can cover it."""
+    counts = Counter(value for item in items if is_annotation(item) for value in (item["identity"], item["url"]))
+    return [{**item, "identity": ""} if is_annotation(item) and max(counts[item["identity"]], counts[item["url"]]) > 1 else item for item in items]
+
+
 def service_findings(job: dict, head: str) -> list:
     """What services report on the PR head through their checks: each failed check, then each warning or failure annotation."""
     items = []
@@ -1473,12 +1484,12 @@ def service_findings(job: dict, head: str) -> list:
             items.append(failed_check_item(check, head))
         if (check.get("output") or {}).get("annotations_count"):
             items += annotation_items(job, check)
-    return items
+    return without_shared_identities(items)
 
 
 def open_annotations(job: dict, findings: list) -> list:
     """The check annotations at the head that the user did not allow; each keeps the PR out of Ready."""
-    return [item for item in findings if is_annotation(item) and item["key"] not in job["pr"]["allowed"]]
+    return [item for item in findings if is_annotation(item) and item["identity"] not in job["pr"]["allowed"]]
 
 
 def note_unfixed(job: dict, annotations: list) -> None:
@@ -1537,7 +1548,9 @@ def answer_comments(job: dict) -> None:
         return
     for url in [url for url, entry in pending.items() if "annotation" in entry]:
         entry = pending.pop(url)
-        if entry.get("allowed"):
+        if entry.get("allowed") and not entry["annotation"]:
+            event(job["id"], f"check annotation at {entry['location']} still blocks PR #{pr['number']}: the hub can't tell it from another annotation; fix it, or resolve it in the service", notice=True)
+        elif entry.get("allowed"):
             pr["allowed"][entry["annotation"]] = entry["body"]
             event(job["id"], f"check annotation at {entry['location']} left as is on PR #{pr['number']}, as you decided: {entry['body']}", notice=True)
     resolved = posted = unanswered = 0
@@ -1688,7 +1701,7 @@ def comments_feedback(job: dict, comments: list) -> Feedback:
             continue
         lines += [item_heading(item), f"Comment: {item['url']}", "", body, ""]
         if is_annotation(item):
-            pr["pending_replies"][item["url"]] = {"inline": False, "body": "", "annotation": item["key"], "location": item["location"]}
+            pr["pending_replies"][item["url"]] = {"inline": False, "body": "", "annotation": item["identity"], "location": item["location"]}
         elif asks_for_work(item) and not item["key"].startswith("check:"):
             pr["pending_replies"][item["url"]] = {"inline": bool(item["location"]), "body": ""}
     path.write_text("\n".join(lines))
@@ -1737,6 +1750,18 @@ def approval_gap(view: dict) -> str:
 def rebase_report(view: dict) -> str:
     """GitHub's report of a branch that is behind its base or in conflict with it, in words."""
     return f"GitHub reports the branch {view['mergeStateStatus'].lower()}"
+
+
+def merge_state_gap(view: dict) -> str:
+    """Why GitHub's merge state rules out a merge; "" for a state that allows one."""
+    state = view.get("mergeStateStatus")
+    if state in MERGEABLE_STATES:
+        return ""
+    if state == MERGE_STATE_UNKNOWN:
+        return MERGE_STATE_WAIT
+    if state in REBASE_STATES:
+        return rebase_report(view)
+    return f"GitHub reports the merge {state.lower()}" if state else "GitHub reports no merge state"
 
 
 def waiting_on(job: dict, view: dict, gaps: list, lacking: int) -> list:
@@ -2314,11 +2339,7 @@ def merge_gaps(job: dict) -> list:
     if head != pr["ready_sha"]:
         return [f"its head is {head[:12]}, and {pr['ready_sha'][:12]} was ready"]
     gaps = ready_gaps(view, open_review_threads(job), open_annotations(job, service_findings(job, head)))
-    if view.get("mergeStateStatus") == MERGE_STATE_UNKNOWN:
-        gaps.append(MERGE_STATE_WAIT)
-    if view.get("mergeStateStatus") in REBASE_STATES:
-        gaps.append(rebase_report(view))
-    return gaps + list(filter(None, [round_label(new_comments(job)), approval_gap(view)]))
+    return gaps + list(filter(None, [merge_state_gap(view), round_label(new_comments(job)), approval_gap(view)]))
 
 
 def merge_blocker(job: dict) -> str:
