@@ -1134,6 +1134,41 @@ class PullRequestTest(HubTest):
         self.assertEqual(self.read_gh()["merges"], [])
         self.assertEqual(self.job()["state"], "done")
 
+    def test_merge_is_refused_when_the_pr_changed_after_the_poll_or_github_cannot_be_read(self):
+        head = self.reach_pr_open()["pushed_sha"]
+        self.green_view(head, reviewDecision="APPROVED")
+        self.tick()
+        eligible = self.read_gh()
+        thread = {"id": "T1", "isResolved": False, "comments": {"nodes": [{"url": "u1", "author": {"login": "sebastian", "__typename": "User"}}]}}
+        comment = {"id": 31, "user": {"login": "sebastian", "type": "User"}, "body": "wait", "html_url": "u31", "created_at": iso(datetime.now(timezone.utc))}
+        running = {"__typename": "CheckRun", "name": "smoke", "status": "IN_PROGRESS"}
+
+        def view(**fields):
+            return lambda state: state["prs"]["100"]["view"].update(fields)
+
+        changes = (
+            (view(state="CLOSED"), "GitHub reports it closed"),
+            (view(headRefOid="f" * 40), f"its head is ffffffffffff, and {head[:12]} was ready"),
+            (view(statusCheckRollup=[running]), "1 check running (smoke)"),
+            (view(mergeStateStatus="UNKNOWN"), "GitHub has not computed the merge state yet"),
+            (view(mergeStateStatus="DIRTY"), "GitHub reports the branch dirty"),
+            (view(reviewDecision="CHANGES_REQUESTED"), "a reviewer requested changes"),
+            (lambda state: state.update(threads=[thread]), "1 open review thread"),
+            (lambda state: state["api"].update({"repos/acme/widgets/issues/100/comments": [comment]}), "1 new comment"),
+            (lambda state: state.update(prs={}), "PR #100 can't be checked, so it was not merged"),
+        )
+        for change, reason in changes:
+            with self.subTest(reason):
+                self.write_gh(eligible)
+                self.update_gh(change)
+                with self.assertRaisesRegex(self.hub.HubError, re.escape(reason)):
+                    self.control(lambda state: self.hub.merge(state, self.hub.find_job(state, "ABC-400")))
+                self.assertEqual((self.read_gh()["merges"], self.read_gh()["reruns"]), ([], []))
+                self.assertEqual((self.job()["state"], self.remote_head(self.job()["branch"])), ("done", head))
+        self.write_gh(eligible)
+        self.control(lambda state: self.hub.merge(state, self.hub.find_job(state, "ABC-400")))
+        self.assertEqual(self.job()["state"], "merged")
+
     def test_a_merge_state_github_has_not_computed_yet_keeps_the_pr_out_of_ready(self):
         head = self.reach_pr_open()["pushed_sha"]
         self.green_view(head, reviewDecision="APPROVED", mergeStateStatus="UNKNOWN")

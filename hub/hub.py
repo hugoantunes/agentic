@@ -136,6 +136,7 @@ NOTICE, INFO = "!", "-"
 PR_FIELDS = "state,headRefOid,mergeStateStatus,reviewDecision,statusCheckRollup"
 REBASE_STATES = frozenset({"BEHIND", "DIRTY"})
 MERGE_STATE_UNKNOWN = "UNKNOWN"
+MERGE_STATE_WAIT = "GitHub has not computed the merge state yet"
 FAILED_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"})
 PASSED_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 STOPWORDS = frozenset("a an and at by for from in is it of on or the to when with".split())
@@ -1742,7 +1743,7 @@ def waiting_on(job: dict, view: dict, gaps: list, lacking: int) -> list:
     """Everything the PR still waits on, for `status` and the board; `lacking` counts the base migration commits the head lacks."""
     waits = list(gaps)
     if view.get("mergeStateStatus") == MERGE_STATE_UNKNOWN:
-        waits.append("GitHub has not computed the merge state yet")
+        waits.append(MERGE_STATE_WAIT)
     if view.get("mergeStateStatus") in REBASE_STATES:
         waits.append(f"{rebase_report(view)}; the hub rebases it")
     elif lacking and adds_migration(job, view["headRefOid"]):
@@ -2303,27 +2304,51 @@ def delete_branch(state: dict, job: dict) -> None:
         event(job["id"], f"kept the local branch {branch}: {last_line(deleted.stderr)}")
 
 
-def merge_blocker(job: dict) -> str:
-    """What keeps `merge` from running, for the repo's migrations; "" when nothing does.
+def merge_gaps(job: dict) -> list:
+    """What GitHub now reports against merging the head that was ready. It only reads: no rebase, no CI rerun and no developer round."""
+    pr = job["pr"]
+    view = gh_json("pr", "view", str(pr["number"]), "--repo", job["slug"], "--json", PR_FIELDS)
+    if view["state"] != "OPEN":
+        return [f"GitHub reports it {view['state'].lower()}"]
+    head = view["headRefOid"]
+    if head != pr["ready_sha"]:
+        return [f"its head is {head[:12]}, and {pr['ready_sha'][:12]} was ready"]
+    gaps = ready_gaps(view, open_review_threads(job), open_annotations(job, service_findings(job, head)))
+    if view.get("mergeStateStatus") == MERGE_STATE_UNKNOWN:
+        gaps.append(MERGE_STATE_WAIT)
+    if view.get("mergeStateStatus") in REBASE_STATES:
+        gaps.append(rebase_report(view))
+    return gaps + list(filter(None, [round_label(new_comments(job)), approval_gap(view)]))
 
-    Either the hub can't use repos.json, so it can't check, or the head that was ready lacks a base migration.
+
+def merge_blocker(job: dict) -> str:
+    """What keeps `merge` from running; "" when nothing does.
+
+    Either the hub can't use repos.json, git or GitHub, so it can't check, or the head that was ready
+    lacks a base migration, or the PR is no longer ready and approved.
     """
     pr = job["pr"]
     try:
         read_migrations_path(job["slug"])
     except (OSError, ValueError) as error:
         return f"{REPOS_PATH} can't be used, so the hub can't check PR #{pr['number']} for a base migration it lacks: {describe(error)}; fix the file, then `merge {job['id']}` again"
-    lacking = base_migrations(job, pr["ready_sha"])
+    try:
+        lacking = base_migrations(job, pr["ready_sha"])
+        gaps = merge_gaps(job)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return f"PR #{pr['number']} can't be checked, so it was not merged: {describe(error)}; `merge {job['id']}` again"
     if lacking:
         return f"PR #{pr['number']} is {migration_gap(job, lacking)}; the next poll takes the base migration in, and `merge {job['id']}` works once the PR is ready to merge again"
+    if gaps:
+        return f"PR #{pr['number']} is no longer ready to merge: {'; '.join(gaps)}; `merge {job['id']}` works once that is settled"
     return ""
 
 
 def merge(state: dict, job: dict) -> None:
     """Squash-merge the PR at the head that was ready and approved; never --admin or --auto.
 
-    The base can gain a migration after the last poll, so the head is checked against the base once more.
-    A merge never runs unchecked: a repos.json the hub can't use refuses it.
+    The PR and its base can change after the last poll, so both are checked once more.
+    A merge never runs unchecked: a repos.json, git or GitHub the hub can't use refuses it.
     """
     if job["state"] != DONE:
         raise HubError(f"{job['id']} is {job['state']}, not {DONE}; `merge` needs a ready and approved PR")
