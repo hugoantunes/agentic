@@ -706,6 +706,88 @@ class PullRequestTest(HubTest):
             self.assertNotIn(noise, comments)
         self.assertEqual(self.job()["pr"]["seen"], ["review:9", "inline:1"])
 
+    def service_run(self, conclusion: str, annotations: int, **output) -> dict:
+        settled = iso(datetime.now(timezone.utc) - timedelta(minutes=10))
+        return {"id": 41, "name": "SonarCloud Code Analysis", "app": {"slug": "sonarqubecloud"}, "status": "completed", "conclusion": conclusion,
+                "completed_at": settled, "details_url": "https://sonarcloud.io/dashboard?id=w&pullRequest=100", "output": {"annotations_count": annotations, **output}}
+
+    def annotation(self, line: int, title: str, issue: str, level: str = "warning") -> dict:
+        return {"path": "app.py", "start_line": line, "annotation_level": level, "title": title, "blob_href": "https://github.com/acme/widgets/blob/x/app.py",
+                "message": f"\nSee more on https://sonarcloud.io/project/issues?id=w&issues={issue}&pullRequest=100"}
+
+    def report_checks(self, head: str, runs: list, notes: list):
+        api = {f"repos/acme/widgets/commits/{head}/check-runs": runs, "repos/acme/widgets/check-runs/41/annotations": notes}
+        self.update_gh(lambda state: state["api"].update(api))
+        sonar = {"__typename": "CheckRun", "name": "SonarCloud Code Analysis", "status": "COMPLETED", "detailsUrl": "https://sonarcloud.io/dashboard",
+                 "conclusion": runs[0]["conclusion"].upper()}
+        self.green_view(head, statusCheckRollup=[self.green_check(), sonar])
+
+    def test_a_services_failed_check_and_annotations_reach_the_developer_once_and_keep_the_pr_out_of_ready_until_gone(self):
+        head = self.reach_pr_open()["pushed_sha"]
+        unused = 'Remove the unused function parameter "x".'
+        failed = self.service_run("failure", 1, title="Quality Gate failed", summary="![](https://img/failed.png '') [1 New issue](https://sonarcloud.io/issues)")
+        actions = {"id": 42, "name": "lint", "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success", "output": {"annotations_count": 1}}
+        self.report_checks(head, [failed, actions], [self.annotation(1, unused, "AX1"), self.annotation(1, "Consider a docstring", "AX9", level="notice")])
+        summary = {"id": 5, "user": {"login": "sonarqubecloud[bot]", "type": "Bot"}, "body": "Quality Gate failed", "html_url": "u5",
+                   "created_at": iso(datetime.now(timezone.utc) - timedelta(minutes=10))}
+        self.update_gh(lambda state: state["api"].update({"repos/acme/widgets/issues/100/comments": [summary]}))
+        self.script(
+            developer=[{"write": {"app.py": "kept = []\n"}, "commit": "fix/ABC-400: drop x\n\n- drops the unused parameter", "result": {"status": "done"}}],
+            documenter=[{"result": {"status": "done"}}],
+        )
+        self.tick()
+        developer = [call for call in self.calls() if call["role"] == "developer"][-1]
+        comments = Path(developer["prompt"].split("--comments ")[1].strip()).read_text()
+        self.assertIn("## sonarqubecloud failed check (a bot: check its claim)\nComment: https://sonarcloud.io/dashboard?id=w&pullRequest=100\n\n"
+                      "`SonarCloud Code Analysis` failed: Quality Gate failed\n\n[1 New issue](https://sonarcloud.io/issues)\n", comments)
+        self.assertIn("## sonarqubecloud check annotation (a bot: check its claim) on `app.py:1`\n"
+                      f"Comment: https://sonarcloud.io/project/issues?id=w&issues=AX1&pullRequest=100\n\n{unused}\n\nSee more on", comments)
+        self.assertNotIn("Consider a docstring", comments)
+        self.assertNotIn(["api", "--paginate", "repos/acme/widgets/check-runs/42/annotations", "--jq", ".[]"], self.read_gh()["log"])
+        self.assertIn("! ABC-400: PR #100: 1 failed check, 1 new check annotation; developer round 1", self.events())
+
+        self.tick_until(lambda job: job["state"] == "pr_open" and job["rounds"]["pr"] == 1)
+        pushed = self.job()["pushed_sha"]
+        self.report_checks(pushed, [self.service_run("success", 1)], [self.annotation(2, unused, "AX1")])
+        self.tick()
+        job = self.job()
+        self.assertEqual((job["state"], job["rounds"]["pr"], job["pr"]["waiting_on"]), ("pr_open", 1, ["1 open check annotation", "no approval yet"]))
+        self.assertIn("1 check annotation still open on PR #100 after a developer round (app.py:2)", self.events())
+
+        self.report_checks(pushed, [self.service_run("success", 0)], [])
+        self.tick()
+        self.assertEqual(self.job()["state"], "ready")
+
+    def test_a_check_annotation_is_left_as_is_only_when_your_decision_named_it(self):
+        head = self.reach_pr_open()["pushed_sha"]
+        kept_url = "https://sonarcloud.io/project/issues?id=w&issues=AX1&pullRequest=100"
+        other_url = "https://sonarcloud.io/project/issues?id=w&issues=AX2&pullRequest=100"
+        notes = [self.annotation(1, 'Remove the unused function parameter "x".', "AX1"), self.annotation(2, "Rename this variable.", "AX2")]
+        self.report_checks(head, [self.service_run("success", 2)], notes)
+        ask = {"question": f"Leave {kept_url} as is?", "evidence": "callers pass x", "options": [{"label": "Leave it", "effect": "no change"}], "recommended": "Leave it"}
+        replies = [{"comment": kept_url, "body": "Callers pass x."}, {"comment": other_url, "body": "A false positive."}]
+        self.script(
+            developer=[
+                {"result": {"status": "needs_decision", "questions": [ask]}},
+                {"write": {"app.py": "kept = []\n"}, "commit": "fix/ABC-400: keep x\n\n- keeps x", "result": {"status": "done", "replies": replies}},
+            ],
+            documenter=[{"result": {"status": "done"}}],
+        )
+        self.tick_until(lambda job: job["hold"] is not None)
+        self.control(lambda state: self.hub.decide(self.hub.find_job(state, "ABC-400"), "Leave it"))
+        self.tick_until(lambda job: job["state"] == "pr_open" and job["rounds"]["pr"] == 1)
+        self.assertEqual(list(self.job()["pr"]["allowed"].values()), ["Callers pass x."])
+        self.assertEqual(self.read_gh()["posted"], [])
+        self.assertIn("check annotation at app.py:1 left as is on PR #100, as you decided: Callers pass x.", self.events())
+
+        self.report_checks(self.job()["pushed_sha"], [self.service_run("success", 2)], notes)
+        self.tick()
+        self.assertEqual(self.job()["pr"]["waiting_on"], ["1 open check annotation", "no approval yet"])
+        self.assertIn("1 check annotation still open on PR #100 after a developer round (app.py:2)", self.events())
+
+    def green_check(self) -> dict:
+        return {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/acme/widgets/actions/runs/7/job/1"}
+
     def green_view(self, head: str, **fields):
         green = {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/acme/widgets/actions/runs/7/job/1"}
         self.set_view("100", **{"headRefOid": head, "mergeStateStatus": "BLOCKED", "statusCheckRollup": [green], **fields})
@@ -871,6 +953,47 @@ class PullRequestTest(HubTest):
         self.assertEqual(self.read_gh()["posted"], [["repos/acme/widgets/issues/100/comments", f"Re: {url}\n\nDone: it is logged."]])
         self.assertIn("replied to 1 comment on PR #100", self.events())
         self.assertEqual([call["role"] for call in self.calls()[3:]], ["developer", "documenter"])
+
+    def test_a_reply_given_with_a_question_is_posted_after_the_answered_round_pushes(self):
+        self.reach_pr_open()
+        kept_url = "https://github.com/acme/widgets/pull/100#discussion_r11"
+        fixed_url = "https://github.com/acme/widgets/pull/100#discussion_r12"
+        threads = [
+            {"id": "T1", "isResolved": False, "comments": {"nodes": [{"url": kept_url, "author": {"__typename": "Bot", "login": "cubic-dev-ai"}}]}},
+            {"id": "T2", "isResolved": False, "comments": {"nodes": [{"url": fixed_url, "author": {"__typename": "Bot", "login": "cubic-dev-ai"}}]}},
+        ]
+        settled = iso(datetime.now(timezone.utc) - timedelta(minutes=10))
+        inline = [
+            {"id": 11, "user": {"login": "cubic-dev-ai[bot]", "type": "Bot"}, "body": "backfill first", "path": "app.py", "line": 1, "html_url": kept_url, "created_at": settled},
+            {"id": 12, "user": {"login": "cubic-dev-ai[bot]", "type": "Bot"}, "body": "null is dropped", "path": "app.py", "line": 2, "html_url": fixed_url, "created_at": settled},
+        ]
+        self.update_gh(lambda state: (state.update(threads=threads), state["api"].update({"repos/acme/widgets/pulls/100/comments": inline})))
+        question = {"status": "needs_decision", "questions": ["1. Keep null?"], "replies": [{"comment": kept_url, "body": "No change: the backfill gates the merge."}]}
+        self.script(
+            developer=[
+                {"result": question},
+                {"write": {"app.py": "kept = []\n"}, "commit": "fix/ABC-400: keep null\n\n- null is kept", "result": {"status": "done", "replies": [{"comment": fixed_url, "body": "Fixed: null is kept."}]}},
+            ],
+            documenter=[{"result": {"status": "done"}}],
+        )
+        self.tick_until(lambda job: job["hold"] is not None)
+        self.control(lambda state: self.hub.decide(self.hub.find_job(state, "ABC-400"), "keep it"))
+        self.tick_until(lambda job: job["state"] == "pr_open" and job["rounds"]["pr"] == 1)
+        self.assertEqual(self.read_gh()["thread_replies"], [["T1", "No change: the backfill gates the merge."], ["T2", "Fixed: null is kept."]])
+        self.assertNotIn("still open", self.events())
+
+    def test_a_resolved_review_thread_without_a_reply_raises_no_notice(self):
+        self.reach_pr_open()
+        url = "https://github.com/acme/widgets/pull/100#discussion_r11"
+        thread = {"id": "T1", "isResolved": True, "comments": {"nodes": [{"url": url, "author": {"__typename": "Bot", "login": "cubic-dev-ai"}}]}}
+        settled = iso(datetime.now(timezone.utc) - timedelta(minutes=10))
+        inline = [{"id": 11, "user": {"login": "cubic-dev-ai[bot]", "type": "Bot"}, "body": "No blocking issues remain.", "path": "app.py", "line": 1, "html_url": url, "created_at": settled}]
+        self.update_gh(lambda state: (state.update(threads=[thread]), state["api"].update({"repos/acme/widgets/pulls/100/comments": inline})))
+        self.script(developer=[{"result": {"status": "done"}}])
+        self.tick_until(lambda job: job["state"] == "pr_open" and job["rounds"]["pr"] == 1)
+        self.assertEqual(self.read_gh()["thread_replies"], [])
+        self.assertEqual(self.job()["pr"]["pending_replies"], {})
+        self.assertNotIn("still open", self.events())
 
     def test_a_review_thread_without_a_reply_stays_open_with_a_notice(self):
         self.reach_pr_open()
@@ -1716,7 +1839,7 @@ class BoardTest(HubTest):
         page = self.page()
         self.assertEqual((self.step(page, "Review"), self.step(page, "PR")), (("done", "0 min"), ("current attention", "")))
         self.assertIn(
-            '<div class="round"><p><strong>Fixing PR feedback, round 1</strong> · 1 new review comment(s)</p><div class="roundsteps">'
+            '<div class="round"><p><strong>Fixing PR feedback, round 1</strong> · 1 new comment</p><div class="roundsteps">'
             '<span class="current">Develop</span><span class="todo">Document</span><span class="todo">Push</span></div></div>',
             page,
         )

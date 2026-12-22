@@ -199,6 +199,20 @@ while it runs: the run's last message is its result, and every question goes the
     comment asks is unclear, you can't show your fix or answer is right, the comment conflicts
     with a decision, or you would decline a person's request. The resumed session replies once
     the user answers.
+  - A heading marked `check annotation` is an issue a service (such as SonarQube) reports on a
+    line. The PR must have none. Check it against the code, then fix it, test-first when
+    behavior changes. Load more detail with the service's tools when you have them.
+  - To leave a check annotation as is, ask first. Leaving it is right only for a false positive,
+    a fix that breaks a contract (a required signature, an outside API's field name), a cause
+    older than the PR, a security hotspot, a rule that misfires on test code, or a rule that
+    conflicts with the repo's conventions. Name the annotation by its `Comment:` URL in the
+    question. Reply to it only after the user allows it, with the reason. A fixed annotation
+    gets no reply.
+  - Never silence a check annotation: no `NOSONAR`, `noqa`, `type: ignore` or other suppression
+    comment, and never change its status in the service.
+  - A heading marked `failed check` is a service's check that failed, with its summary. Fix what
+    it names. If the fix is outside the code, such as a quality gate setting, it is a question.
+    It gets no reply.
 - **`--conflict`:** run `git fetch origin <base>`, then `git rebase origin/<base>`. Resolve each
   conflict so both sides keep their behavior, run the tests of the conflicted files, then
   `git rebase --continue`. If a conflict needs a choice between the two sides, run

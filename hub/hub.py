@@ -118,7 +118,8 @@ GITHUB_POLL_SECONDS = 90
 STALE_SECONDS = 600
 WATCH_SECONDS = 15
 COMMENT_QUIET_SECONDS = 300
-REVIEW_BOTS = frozenset({"cubic-dev-ai[bot]"})
+ACTIONS_APP = "github-actions"
+ANNOTATION_LEVELS = frozenset({"warning", "failure"})
 NETWORK_RETRY_SECONDS = 120
 KILL_GRACE_SECONDS = 10
 EXIT_GRACE_SECONDS = 120
@@ -147,7 +148,12 @@ HEADER = re.compile(r"\A---\n.*?\n---\n+", re.S)
 GITHUB_REMOTE = re.compile(r"github\.com[:/](?P<slug>[\w.-]+/[\w.-]+?)(?:\.git)?/?$")
 ACTIONS_RUN = re.compile(r"/actions/runs/(\d+)")
 COMMENT_ID = re.compile(r"(\d+)\D*$")
-PR_EXTRAS = {"waiting_on": list, "pending_replies": dict, "retried": dict, "rebase_rounds": list, "repos_note": str}
+PR_EXTRAS = {
+    "waiting_on": list, "pending_replies": dict, "retried": dict, "rebase_rounds": list, "repos_note": str,
+    "allowed": dict, "annotations_note": str,
+}
+LINK = re.compile(r"https?://[^\s)>\]]+")
+ROUND_NOUNS = (("annotation:", "new check annotation"), ("check:", "failed check"))
 RERUN_BUSY = "already running"
 COMMIT_END = "\x1e"
 THREADS_QUERY = (
@@ -165,6 +171,7 @@ BOT_NOISE = (
     re.compile(r"<details>\s*<summary>Prompt for AI agents.*?</details>", re.S),
     re.compile(r"<a\b[^>]*>\s*<picture>.*?</picture>\s*</a>", re.S),
     re.compile(r"<sub>.*?</sub>", re.S),
+    re.compile(r"!\[[^\]]*\]\([^)]*\)[ \t]*"),
 )
 ANSWER_PART = re.compile(r"(\d+)\s*:\s*(.*?)\s*(?=;\s*\d+\s*:|$)", re.S)
 NETWORK_WORDS = re.compile(r"network|connection|dns|resolve|unreachable|timed? ?out|\b50[234]\b", re.I)
@@ -273,9 +280,9 @@ def gh_json(*args: str):
     return json.loads(gh(*args).stdout)
 
 
-def gh_items(path: str) -> list:
-    """Every item of a paginated GitHub REST list; --jq prints one JSON object per line across all pages."""
-    output = gh("api", "--paginate", path, "--jq", ".[]").stdout
+def gh_items(path: str, items: str = ".[]") -> list:
+    """Every item of a paginated GitHub REST list, or of the list `items` names in each page; --jq prints one JSON object per line across all pages."""
+    output = gh("api", "--paginate", path, "--jq", items).stdout
     return [json.loads(line) for line in output.splitlines() if line.strip()]
 
 
@@ -747,6 +754,8 @@ def settle(state: dict, job: dict, result: dict) -> None:
     event(job["id"], f"{role} {result['status']} after {minutes(now() - spoke['started'])}, {price}{advisor}: {result.get('summary', '')}")
     if result["status"] in ("done", "needs_fix"):
         job["network_retried"] = job["docker_retried"] = False
+    if result.get("replies"):
+        keep_replies(job, result["replies"])
     SETTLERS[result["status"]](state, job, role, result)
 
 
@@ -813,8 +822,6 @@ def tldr_lines(tldr: dict) -> list:
 def on_done(state: dict, job: dict, role: str, result: dict) -> None:
     if result.get("tldr"):
         keep_tldr(job, result["tldr"])
-    if result.get("replies"):
-        keep_replies(job, result["replies"])
     if result.get("report"):
         keep_report(job, result["report"])
     if role == "reviewer":
@@ -973,21 +980,36 @@ def comment_id(text: str) -> str:
     return match[1] if match else text.strip()
 
 
+def reply_target(pending: dict, named: str) -> Optional[str]:
+    """The pending reply that a reply names: by its exact URL, else, for a GitHub comment, by the number its URL or id ends with.
+
+    A check annotation's URL is the service's page, whose last number is often the PR's, so it matches only exactly.
+    """
+    if named in pending:
+        return named
+    number = comment_id(named)
+    return next((url for url, entry in pending.items() if "annotation" not in entry and comment_id(url) == number), None)
+
+
 def keep_replies(job: dict, replies: list) -> None:
     """Hold the replies to the PR's review comments for the hub to post after the push.
 
     A reply to a review bot's summary is dropped: the summary asks for nothing. A reply to a
-    comment the hub never sent is a draft for the user.
+    comment the hub never sent is a draft for the user. A reply to a check annotation is the
+    reason to leave it as is; it counts only when given after a decision of the user in the round.
     """
     pending = pr_record(job)["pending_replies"] if job["pr"] else {}
     sent = {comment_id(key) for key in job["pr"]["seen"]} if job["pr"] else set()
     drafts = []
     for reply in replies:
-        named = comment_id(reply.get("comment") or "")
-        url = next((url for url in pending if comment_id(url) == named), None)
-        if url:
-            pending[url]["body"] = (reply.get("body") or "").strip()
-        elif named not in sent:
+        named = (reply.get("comment") or "").strip()
+        url = reply_target(pending, named)
+        body = (reply.get("body") or "").strip()
+        if url and "annotation" in pending[url]:
+            pending[url].update(body=body, allowed=bool(body and pending[url].get("decided")))
+        elif url:
+            pending[url]["body"] = body
+        elif comment_id(named) not in sent:
             drafts.append(reply)
     if drafts:
         write_replies(job, drafts)
@@ -1375,8 +1397,89 @@ def comment(kind: str, item: dict) -> dict:
 
 
 def is_reviewer(author: str, author_type: str, me: str) -> bool:
-    """A person other than me, or a review bot such as cubic; other bots (coverage, dependency updates) are left out."""
-    return author in REVIEW_BOTS or (author_type == "User" and author != me)
+    """A person other than me, or a service: any bot account, as GitHub types it. Only a service's inline comments and checks ask for work; see `asks_for_work`."""
+    return author_type == "Bot" or (author_type == "User" and author != me)
+
+
+def is_annotation(item: dict) -> bool:
+    return item["key"].startswith("annotation:")
+
+
+def service_checks(job: dict, head: str) -> list:
+    """The finished check runs at the PR head of every service but GitHub Actions, whose failures take the CI path."""
+    if not head:
+        return []
+    runs = gh_items(f"repos/{job['slug']}/commits/{head}/check-runs", ".check_runs[]")
+    return [run for run in runs if run.get("status") == "completed" and (run.get("app") or {}).get("slug") != ACTIONS_APP]
+
+
+def annotation_link(note: dict) -> str:
+    """The service's own page for the annotation when its message names one, else the annotated line on GitHub."""
+    found = LINK.search(note.get("message") or "")
+    return found[0] if found else f"{note.get('blob_href', '')}#L{note.get('start_line') or ''}"
+
+
+def annotation_items(job: dict, check: dict) -> list:
+    """The check's warning and failure annotations as review items.
+
+    The key holds the service, the file, the title and a repeat count but not the line, so an
+    annotation keeps its key when a commit moves its line.
+    """
+    app = check["app"]["slug"]
+    items, repeats = [], {}
+    for note in gh_items(f"repos/{job['slug']}/check-runs/{check['id']}/annotations"):
+        if note.get("annotation_level") not in ANNOTATION_LEVELS:
+            continue
+        title, message = (note.get("title") or "").strip(), (note.get("message") or "").strip()
+        base = f"annotation:{app}:{note.get('path')}:{title or one_line(message, 120)}"
+        repeats[base] = repeats.get(base, 0) + 1
+        items.append({
+            "key": f"{base}#{repeats[base]}", "author": app, "author_type": "Bot", "url": annotation_link(note),
+            "location": f"{note.get('path')}:{note.get('start_line') or '?'}",
+            "body": "\n\n".join(filter(None, (title, message, note.get("raw_details")))), "at": check.get("completed_at") or "",
+        })
+    return items
+
+
+def failed_check_item(check: dict, head: str) -> dict:
+    """A service's failed check as a review item, with the summary it reports; its key holds the head, so a later head's failure is new."""
+    app, output = check["app"]["slug"], check.get("output") or {}
+    headline = f"`{check.get('name')}` failed: {output.get('title') or check.get('conclusion')}"
+    return {
+        "key": f"check:{app}:{check.get('name')}:{head}", "author": app, "author_type": "Bot",
+        "url": check.get("details_url") or check.get("html_url") or "", "location": "",
+        "body": "\n\n".join(filter(None, (headline, output.get("summary"), output.get("text")))), "at": check.get("completed_at") or "",
+    }
+
+
+def service_findings(job: dict, head: str) -> list:
+    """What services report on the PR head through their checks: each failed check, then each warning or failure annotation."""
+    items = []
+    for check in service_checks(job, head):
+        if (check.get("conclusion") or "").upper() in FAILED_CONCLUSIONS:
+            items.append(failed_check_item(check, head))
+        if (check.get("output") or {}).get("annotations_count"):
+            items += annotation_items(job, check)
+    return items
+
+
+def open_annotations(job: dict, findings: list) -> list:
+    """The check annotations at the head that the user did not allow; each keeps the PR out of Ready."""
+    return [item for item in findings if is_annotation(item) and item["key"] not in job["pr"]["allowed"]]
+
+
+def note_unfixed(job: dict, annotations: list) -> None:
+    """One notice for the check annotations a developer round had and that a service still reports; a round never gets them twice."""
+    pr = job["pr"]
+    unfixed = [item["location"] for item in annotations if item["key"] in pr["seen"]]
+    if not unfixed:
+        pr["annotations_note"] = ""
+        return
+    text = (
+        f"{plural(len(unfixed), 'check annotation')} still open on PR #{pr['number']} after a developer round ({', '.join(unfixed)}); "
+        "fix it on the branch, or resolve it in the service that reports it"
+    )
+    note_once(job, text, "annotations_note")
 
 
 def thread_starter(comments: list) -> tuple:
@@ -1412,18 +1515,26 @@ def answer_comments(job: dict) -> None:
 
     A reply on a review thread also resolves the thread. A reply to a conversation comment or a
     review body goes out as a PR comment that links to it. A thread left without a reply stays
-    open with a notice, so the user answers it.
+    open with a notice, so the user answers it. A check annotation is never posted to: one the
+    user allowed stops counting against Ready, and the others count until the service drops them.
     """
     pr = pr_record(job)
     pending = pr["pending_replies"]
     if not pending:
         return
+    for url in [url for url, entry in pending.items() if "annotation" in entry]:
+        entry = pending.pop(url)
+        if entry.get("allowed"):
+            pr["allowed"][entry["annotation"]] = entry["body"]
+            event(job["id"], f"check annotation at {entry['location']} left as is on PR #{pr['number']}, as you decided: {entry['body']}", notice=True)
     resolved = posted = unanswered = 0
     for thread in review_threads(job):
         bodies = [pending[url]["body"] for url in thread["urls"] if url in pending and pending[url]["inline"]]
         if not bodies:
             continue
         body = next(filter(None, bodies), "")
+        if not body and thread["resolved"]:
+            continue
         fields = ("-f", f"query={RESOLVE_MUTATION}", "-f", f"thread={thread['id']}", "-f", f"body={body}")
         if body and gh("api", "graphql", *fields, check=False).returncode == 0:
             resolved += 1
@@ -1515,8 +1626,17 @@ def new_comments(job: dict) -> list:
 
 
 def asks_for_work(item: dict) -> bool:
-    """False for a review bot's review body: it is the bot's summary, and its findings come as inline comments."""
-    return not (item["author"] in REVIEW_BOTS and item["key"].startswith("review:"))
+    """False for a service's conversation comment or review body: it is the service's summary, and its findings come as inline comments or check annotations."""
+    return not (item["author_type"] == "Bot" and item["key"].startswith(("issue:", "review:")))
+
+
+def round_label(items: list) -> str:
+    """The items that ask for work, in words, such as `1 new comment, 2 new check annotations`."""
+    counts = {}
+    for item in filter(asks_for_work, items):
+        noun = next((noun for prefix, noun in ROUND_NOUNS if item["key"].startswith(prefix)), "new comment")
+        counts[noun] = counts.get(noun, 0) + 1
+    return ", ".join(plural(number, noun) for noun, number in counts.items())
 
 
 def settled(comments: list) -> bool:
@@ -1531,21 +1651,35 @@ def bot_text(body: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", body).strip()
 
 
+def item_heading(item: dict) -> str:
+    """The heading of one review item in the developer's file; a service's item is marked as a claim to check."""
+    where = f" on `{item['location']}`" if item["location"] else ""
+    if item["author_type"] != "Bot":
+        return f"## {item['author']}{where}"
+    kind = " check annotation" if is_annotation(item) else " failed check" if item["key"].startswith("check:") else ""
+    return f"## {item['author']}{kind} (a bot: check its claim){where}"
+
+
 def comments_feedback(job: dict, comments: list) -> Feedback:
+    """The round's review items in one file for the developer: comments, check annotations and failed checks.
+
+    Each comment that asks for work, and each check annotation, gets a pending reply. A failed
+    check gets none: the service reports again on the next push.
+    """
     pr = job["pr"]
     path = trigger_path(job, "comments.md")
     lines = [f"# Review comments on PR #{pr['number']} ({pr['url']})", ""]
     for item in comments:
-        where = f" on `{item['location']}`" if item["location"] else ""
-        bot = " (a bot: check its claim)" if item["author"] in REVIEW_BOTS else ""
-        body = bot_text(item["body"]) if bot else item["body"].strip()
+        body = bot_text(item["body"]) if item["author_type"] == "Bot" else item["body"].strip()
         if not body:
             continue
-        lines += [f"## {item['author']}{bot}{where}", f"Comment: {item['url']}", "", body, ""]
-        if asks_for_work(item):
+        lines += [item_heading(item), f"Comment: {item['url']}", "", body, ""]
+        if is_annotation(item):
+            pr["pending_replies"][item["url"]] = {"inline": False, "body": "", "annotation": item["key"], "location": item["location"]}
+        elif asks_for_work(item) and not item["key"].startswith("check:"):
             pr["pending_replies"][item["url"]] = {"inline": bool(item["location"]), "body": ""}
     path.write_text("\n".join(lines))
-    return Feedback(f"{len(comments)} new review comment(s)", ("--comments", str(path)), tuple(("seen", c["key"]) for c in comments))
+    return Feedback(round_label(comments), ("--comments", str(path)), tuple(("seen", c["key"]) for c in comments))
 
 
 def request_developer(job: dict, feedback: Feedback) -> None:
@@ -1570,11 +1704,13 @@ def build_gaps(checks: list) -> list:
     return gaps if checks else ["no checks reported yet"]
 
 
-def ready_gaps(view: dict, threads: list) -> list:
-    """What keeps the PR from Ready, the merge state and the base's migrations aside: the build and the reviewers' open threads."""
+def ready_gaps(view: dict, threads: list, annotations: list) -> list:
+    """What keeps the PR from Ready, the merge state and the base's migrations aside: the build, the reviewers' open threads and the open check annotations."""
     gaps = build_gaps(view.get("statusCheckRollup") or [])
     if threads:
         gaps.append(f"{plural(len(threads), 'open review thread')}")
+    if annotations:
+        gaps.append(plural(len(annotations), "open check annotation"))
     return gaps
 
 
@@ -1623,7 +1759,7 @@ def set_pr_stage(job: dict, target: str, head: str, reason: str = "") -> None:
     elif previous == DONE:
         event(job["id"], f"PR #{pr['number']} is no longer ready to merge: {reason}", notice=True)
     else:
-        text = "its build is green, no review thread is open, it has no conflict and it lacks no base migration; it waits for an approval"
+        text = "its build is green, no review thread or check annotation is open, it has no conflict and it lacks no base migration; it waits for an approval"
         event(job["id"], f"ready: PR #{pr['number']} at {head[:12]}: {text}", notice=True)
 
 
@@ -1659,7 +1795,7 @@ def bring_base_in(state: dict, job: dict, head: str, lacking: int) -> None:
 
 
 def update_readiness(state: dict, job: dict, view: dict, gaps: list, lacking: int) -> None:
-    """Ready: a green build, no open review thread, no conflict and no base migration that the head lacks. Done: Ready and approved.
+    """Ready: a green build, no open review thread or check annotation, no conflict and no base migration that the head lacks. Done: Ready and approved.
 
     GitHub's report of a conflict starts a rebase earlier in the poll. While GitHub has not computed
     the merge state, the PR can still have a conflict, and the next poll has the state. With nothing
@@ -1687,7 +1823,7 @@ def finish(state: dict, job: dict, text: str) -> None:
 
 
 def poll_pr(state: dict, job: dict) -> None:
-    """Act on the PR's GitHub state, one problem per poll: a branch GitHub reports behind or in conflict, a CI failure the developer left unchanged, a CI failure, then review comments; else readiness, which takes in the base's new migrations first."""
+    """Act on the PR's GitHub state, one problem per poll: a branch GitHub reports behind or in conflict, a CI failure the developer left unchanged, a CI failure, then review comments with the services' check findings; else readiness, which takes in the base's new migrations first."""
     if job["state"] not in ON_GITHUB or job["paused"]:
         return
     pr = pr_record(job)
@@ -1697,7 +1833,9 @@ def poll_pr(state: dict, job: dict) -> None:
         return
     head = view["headRefOid"]
     note_head(job, head)
-    gaps = ready_gaps(view, open_review_threads(job))
+    findings = service_findings(job, head)
+    annotations = open_annotations(job, findings)
+    gaps = ready_gaps(view, open_review_threads(job), annotations)
     lacking = base_migrations(job, head)
     pr["waiting_on"] = waiting_on(job, view, gaps, lacking)
     if view.get("mergeStateStatus") in REBASE_STATES:
@@ -1713,14 +1851,15 @@ def poll_pr(state: dict, job: dict) -> None:
     if ci:
         request_developer(job, ci)
         return
-    comments = new_comments(job)
+    comments = new_comments(job) + [item for item in findings if item["key"] not in pr["seen"]]
     if not any(asks_for_work(item) for item in comments):
         pr["seen"] += [item["key"] for item in comments]
+        note_unfixed(job, annotations)
         update_readiness(state, job, view, gaps, lacking)
     elif settled(comments):
         request_developer(job, comments_feedback(job, comments))
     else:
-        quiet_wait = f"{plural(len(comments), 'new comment')}; the developer gets them after {COMMENT_QUIET_SECONDS // 60} quiet min"
+        quiet_wait = f"{round_label(comments)}; the developer gets them after {COMMENT_QUIET_SECONDS // 60} quiet min"
         pr["waiting_on"].insert(0, quiet_wait)
         set_pr_stage(job, PR_OPEN, head, quiet_wait)
 
@@ -2025,11 +2164,21 @@ def record_decision(plan: Path, decided: list) -> None:
     plan.write_text(updated + ("\n" + tail if tail else ""))
 
 
+def note_decided_annotations(job: dict, questions: str) -> None:
+    """Mark each pending check annotation the answered questions name by its URL: a reply to it from now on can leave it as is."""
+    if not job["pr"]:
+        return
+    for url, entry in pr_record(job)["pending_replies"].items():
+        if "annotation" in entry and url in questions:
+            entry["decided"] = True
+
+
 def decide(job: dict, answer: str) -> None:
     hold = job["hold"]
     if not hold or hold["kind"] != "decision":
         raise HubError(f"{job['id']} has no open question")
     decided = decisions(hold, answer)
+    note_decided_annotations(job, "\n".join(hold["questions"]))
     record_decision(Path(job["plan"]), decided)
     if plan_copy(job).is_file():
         record_decision(plan_copy(job), decided)
